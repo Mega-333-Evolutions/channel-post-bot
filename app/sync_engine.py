@@ -22,7 +22,11 @@ Safety rules
   * what TELEGRAM does to a channel is not an admin's edit: a channel it restricts (a copyright strike turns every post
     into "This message couldn't be displayed on your device due to copyright infringement"), a single post it holds
     back, a notice shown instead of a post, or many posts that suddenly all show one and the same text are left exactly
-    as saved - nothing is edited, removed or added for them.
+    as saved - nothing is edited, removed or added for them;
+  * when Telegram ITSELF keeps failing (timeouts, internal errors) a read is repeated after a pause; a batch it keeps
+    failing on is read again in smaller pieces, and a post it won't hand over even alone is left exactly as saved (it is
+    NOT taken for deleted); if it fails for everything the look is given up (`report.stuck`, nothing is decided on half a
+    look) and the next one tries again.
 """
 from __future__ import annotations
 
@@ -35,7 +39,7 @@ from typing import Any, Optional
 from telethon import errors, types
 
 from .db import as_utc, utcnow
-from .replace_engine import fetch_messages
+from .replace_engine import TelegramStuck, fetch_messages
 from .repost_engine import delete_batch
 from .restrictions import message_restriction, norm_text, probe_channel
 from .richmsg import Rich, entry as rich_entry, is_rich_message, plain_of_message, rich_from_received, rich_of, with_fingerprint
@@ -51,6 +55,9 @@ DEEP_EVERY = 24 * 3600  # the automatic looks read every possible id at least th
 MIN_FOR_ANOMALY = 5
 MASS_SAME = 5  # this many posts that suddenly show the very same new text are not edits by a person
 MAX_PROBE = 300  # requests spent finding the newest message the first time (30 000 ids)
+SPLIT = 10  # a batch of saved posts that Telegram keeps failing on is read again in pieces of this many ids, then singly
+MAX_FAILS = 6  # failed requests (each costs Telethon's six tries) a look spends on finding the posts Telegram can't hand over
+UNREADABLE_NOTE = "Telegram keeps failing when I ask for them"
 
 
 # ----------------------------------------------------------------------------------------------- options
@@ -95,6 +102,7 @@ class SyncReport:
     busy: bool = False  # a long job started: the look was cut short
     anomaly: Optional[str] = None
     error: Optional[str] = None
+    stuck: bool = False  # Telegram ITSELF kept failing (timeouts, internal errors): the look was cut short
     scanned_to: int = 0
 
     @property
@@ -324,6 +332,47 @@ async def _adopt(db, ch, rep: SyncReport, fresh: list, opts: SyncOptions, busy, 
             rep.adopted.append(m.id)
 
 
+def stuck_error(e: BaseException) -> str:
+    """The report's words when Telegram ITSELF kept failing (timeouts, internal errors): not a refusal - the look is cut
+    short, nothing is decided on half a look, and the next check tries again."""
+    what = str(e) if isinstance(e, TelegramStuck) else f"Telegram kept failing ({type(e).__name__}: {str(e)[:80]})"
+    return f"{what} - this look was cut short, the next check tries again."
+
+
+class Fails:
+    """How one look fared while it read the saved posts: the requests that failed, and the latest failure."""
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.last: Optional[TelegramStuck] = None
+
+
+async def read_ids(
+    client, peer, ids: list, fails: Fails, lost: list, *, patient: bool = True, pause: float = PAUSE
+) -> dict:
+    """{id: message} for these ids (None / MessageEmpty: the message is gone). Telegram keeps failing on a batch when one
+    heavy or broken message in it makes the request time out: the batch is then read again in pieces of SPLIT ids, and a
+    piece that fails in single ids. An id that fails even alone is left out of the answer and added to `lost`: its saved
+    post stays exactly as it is - it is NOT taken for deleted. `fails` is shared by the whole look: past MAX_FAILS
+    Telegram is failing for everything, and TelegramStuck is raised."""
+    try:
+        got = await (fetch_messages(client, peer, ids) if patient else fetch_messages(client, peer, ids, waits=()))
+        return dict(zip(ids, got))
+    except TelegramStuck as e:
+        fails.n, fails.last = fails.n + 1, e
+        if fails.n > MAX_FAILS:
+            raise
+        if len(ids) == 1:
+            lost.extend(ids)
+            return {}
+    step = SPLIT if len(ids) > SPLIT else 1
+    out: dict = {}
+    for i in range(0, len(ids), step):
+        out.update(await read_ids(client, peer, ids[i : i + step], fails, lost, patient=False, pause=pause))
+        await asyncio.sleep(pause)
+    return out
+
+
 async def _compare_saved(
     client, db, ch, rep: SyncReport, opts: SyncOptions, busy, progress, moved=None, pts: Optional[int] = None
 ) -> None:
@@ -344,13 +393,15 @@ async def _compare_saved(
     by_id = {p.message_id: p for p in judge}
     ids = sorted(by_id)
     gone, edits = [], []
+    fails = Fails()  # the requests of this look that failed (see read_ids)
+    lost = []  # saved posts Telegram would not hand over: they stay exactly as saved
     for i in range(0, len(ids), CHUNK):
         if busy():
             rep.busy = True
             return
         chunk = ids[i : i + CHUNK]
-        msgs = await fetch_messages(client, peer, chunk)
-        for mid, m in zip(chunk, msgs):
+        got = await read_ids(client, peer, chunk, fails, lost, pause=opts.pause)
+        for mid, m in got.items():
             p = by_id[mid]
             if is_gone(m):
                 gone.append(p)
@@ -370,12 +421,17 @@ async def _compare_saved(
         if progress:
             await progress(rep)
         await asyncio.sleep(opts.pause)
+    if lost:
+        if len(lost) == len(ids):  # not a single saved post could be read: Telegram is failing for everything
+            raise fails.last
+        hold_back(rep, lost, UNREADABLE_NOTE)
     edits, held = split_mass_text(edits)
     if held:
         hold_back(rep, [p.message_id for p, _ in held], MASS_NOTE)
     if gone:
         really = moved is not None and moved >= len(gone)  # at least one event for each post that vanished
-        everything = len(ids) >= MIN_FOR_ANOMALY and len(gone) == len(ids)
+        seen = len(ids) - len(lost)  # (a post Telegram would not hand over proves nothing either way)
+        everything = seen >= MIN_FOR_ANOMALY and len(gone) == seen
         if everything and not really:
             # No earlier look to compare with (or too few events): is the bot blind, or are the posts really gone? If it
             # can read other messages of the channel it is not blind.
@@ -385,7 +441,7 @@ async def _compare_saved(
             really = await sees_live_messages(client, peer, pts, pause=opts.pause)
         if everything and not really:
             rep.anomaly = (
-                f"All {len(ids)} saved posts look deleted, and I can't read any other message of the channel either, "
+                f"All {seen} saved posts look deleted, and I can't read any other message of the channel either, "
                 "so none was removed here - check that the bot is still an admin of the channel."
             )
         else:
@@ -517,7 +573,8 @@ async def _import_history(client, db, ch, rep: SyncReport, opts: SyncOptions, bu
 
 # ----------------------------------------------------------------------------------------- entry points
 async def sync_channel(client, db, ch, opts: Optional[SyncOptions] = None, *, busy=None, progress=None) -> SyncReport:
-    """One full look at a channel (see the module text). Never raises Telegram's refusals: they end up in `report.error`."""
+    """One full look at a channel (see the module text). Never raises Telegram's refusals or its own trouble (timeouts,
+    internal errors): they end up in `report.error`."""
     opts = opts or SyncOptions()
     busy = busy or (lambda: False)
     rep = SyncReport(channel=ch)
@@ -538,6 +595,8 @@ async def sync_channel(client, db, ch, opts: Optional[SyncOptions] = None, *, bu
             await _import_history(client, db, ch, rep, opts, busy, progress, state)
     except errors.RPCError as e:
         rep.error = explain_rpc(e)
+    except TelegramStuck as e:
+        rep.error, rep.stuck = stuck_error(e), True
     return rep
 
 
@@ -597,4 +656,6 @@ async def sync_ids(client, db, ch, ids, opts: Optional[SyncOptions] = None, *, a
             await _adopt(db, ch, rep, fresh, opts, busy, now)
     except errors.RPCError as e:
         rep.error = explain_rpc(e)
+    except TelegramStuck as e:
+        rep.error, rep.stuck = stuck_error(e), True
     return rep

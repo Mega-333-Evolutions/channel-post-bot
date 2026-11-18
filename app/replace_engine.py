@@ -97,9 +97,38 @@ class UndoResult:
     failed: list = field(default_factory=list)
 
 
-async def fetch_messages(client, peer, ids: list) -> list:
-    res = await flood_retry(lambda: client.get_messages(peer, ids=ids))
-    return list(res)
+STUCK_WAITS = (5.0, 20.0)  # seconds: Telegram itself keeps failing -> the read is repeated after these pauses
+
+
+class TelegramStuck(ValueError):
+    """Telegram itself kept failing (timeouts, internal errors) for a read: not a refusal, and the same request may work a
+    minute later. (A ValueError like Telethon's own "Request was unsuccessful", so handlers that caught that still do.)"""
+
+
+def is_stuck(e: BaseException) -> bool:
+    """Telegram's own trouble after Telethon gave up on a request: a server error, a timeout, or Telethon's "Request was
+    unsuccessful 6 time(s)" (what it raises when each of its tries met such an error or a short flood wait)."""
+    if isinstance(e, (TelegramStuck, errors.ServerError, errors.TimedOutError)):
+        return True
+    return isinstance(e, ValueError) and str(e).startswith("Request was unsuccessful")
+
+
+async def fetch_messages(client, peer, ids: list, *, waits=None) -> list:
+    """The messages with these ids (None / MessageEmpty where there is none). When Telegram itself keeps failing, the read is
+    repeated after the pauses in `waits` (default STUCK_WAITS); when it never works TelegramStuck is raised."""
+    for pause in (*(STUCK_WAITS if waits is None else waits), None):
+        try:
+            res = await flood_retry(lambda: client.get_messages(peer, ids=ids))
+            return list(res)
+        except Exception as e:
+            if not is_stuck(e):
+                raise
+            span = f"{ids[0]}-{ids[-1]}" if ids else "-"
+            reason = str(e) if isinstance(e, ValueError) else type(e).__name__
+            if pause is None:
+                raise TelegramStuck(f"Telegram kept failing ({reason}) while I read messages {span}") from e
+            log.info("Telegram failed reading messages %s (%s): trying again in %ss", span, reason, pause)
+            await asyncio.sleep(pause)
 
 
 async def get_top_id(client, peer) -> Optional[int]:

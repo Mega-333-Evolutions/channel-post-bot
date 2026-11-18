@@ -15,8 +15,9 @@ import logging
 import time
 from typing import Optional
 
+from .replace_engine import is_stuck
 from .servicemsg import RIGHTS_ERRORS, action_label, remove
-from .sync_engine import SyncOptions, SyncReport, sync_channel, sync_ids
+from .sync_engine import SyncOptions, SyncReport, stuck_error, sync_channel, sync_ids
 from .tgutil import esc, peer_of
 
 log = logging.getLogger(__name__)
@@ -37,6 +38,7 @@ class Syncer:
         self.tell_restricted_every = 7 * 86400.0  # ... a restriction by Telegram can last for weeks: once a week
         self.max_ids = 300  # more changed ids than this in one channel: look at the whole channel instead
         self.max_tries = 8  # a message that stays "too fresh" is given up after this many rounds
+        self.stuck_looks = 3  # Telegram failing for this many looks at a channel in a row: the owners are told
         self.history_seconds = 150.0  # a timed check reads a channel's older posts for this long, then goes on next time
         self._busy = asyncio.Lock()  # one look at a time
         self._edits: dict = {}  # channel id -> message ids edited
@@ -47,6 +49,7 @@ class Syncer:
         self._tasks: list = []
         self._cache: dict = {}
         self._told: dict = {}
+        self._stuck: dict = {}  # channel id -> looks in a row that were cut short because Telegram kept failing
         self.last_reports: dict = {}  # channel id -> its latest SyncReport
 
     # ----------------------------------------------------------------------------------------- running
@@ -140,6 +143,12 @@ class Syncer:
 
     async def _after(self, ch, rep: SyncReport) -> None:
         self.last_reports[ch.id] = rep
+        if rep.stuck:  # Telegram itself keeps failing: one or two looks are a blip, a few in a row are worth telling
+            self._stuck[ch.id] = self._stuck.get(ch.id, 0) + 1
+            if self._stuck[ch.id] >= self.stuck_looks:
+                await self.tell_owners(ch, "stuck", self._stuck_text(ch))
+        elif not rep.error and not rep.busy:
+            self._stuck.pop(ch.id, None)
         if rep.changed or rep.error or rep.anomaly:
             log.info(
                 "channel %s: %s removed, %s updated, %s new, %s service messages deleted%s",
@@ -169,6 +178,13 @@ class Syncer:
         return (
             f"🚫 Telegram holds back {n} post(s) of <b>{esc(ch.title)}</b> ({esc(why or 'restricted')}). "
             "Their saved copies in My posts stay exactly as they are."
+        )
+
+    @staticmethod
+    def _stuck_text(ch) -> str:
+        return (
+            f"⚠️ Telegram keeps failing (timeouts / internal errors) when I read <b>{esc(ch.title)}</b>, so I can't compare "
+            "My posts with it for now. Nothing in My posts was changed; I try again at every check."
         )
 
     @staticmethod
@@ -207,8 +223,12 @@ class Syncer:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                log.exception("looking at channel %s failed", ch.id)
-                rep = SyncReport(channel=ch, error=f"{type(e).__name__}: {str(e)[:120]}")
+                if is_stuck(e):  # Telegram itself kept failing (not a bug): the next look tries again
+                    log.info("looking at channel %s: Telegram kept failing: %s", ch.id, e)
+                    rep = SyncReport(channel=ch, error=stuck_error(e), stuck=True)
+                else:
+                    log.exception("looking at channel %s failed", ch.id)
+                    rep = SyncReport(channel=ch, error=f"{type(e).__name__}: {str(e)[:120]}")
             await self._after(ch, rep)
             reports.append(rep)
         return reports
@@ -306,8 +326,12 @@ class Syncer:
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                log.exception("looking at the changes in channel %s failed", cid)
-                rep = SyncReport(channel=ch, error=f"{type(e).__name__}: {str(e)[:120]}")
+                if is_stuck(e):  # Telegram itself kept failing (not a bug): the next timed check looks at these again
+                    log.info("looking at the changes in channel %s: Telegram kept failing: %s", cid, e)
+                    rep = SyncReport(channel=ch, error=stuck_error(e), stuck=True)
+                else:
+                    log.exception("looking at the changes in channel %s failed", cid)
+                    rep = SyncReport(channel=ch, error=f"{type(e).__name__}: {str(e)[:120]}")
             await self._after(ch, rep)
             if rep.busy:  # a long job started in the meantime: let the next timed check have it
                 continue

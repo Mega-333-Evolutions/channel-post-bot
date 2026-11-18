@@ -575,6 +575,12 @@ Rules that keep it safe:
   the channel: it looks at the channel's newest messages. If it sees any of them, the saved posts really are gone and they are
   removed from My posts. If it can't read a single message of the channel, nothing is removed - then the bot has most likely
   lost access (check that it is still an admin) - and the report says so.
+- **When Telegram itself fails** (timeouts, "internal issues" - in the log Telethon's `Request was unsuccessful 6 time(s)`), a
+  read is repeated after 5 and then 20 seconds. A batch of saved posts that Telegram still won't give is read again in smaller
+  pieces, down to one post: a post it can't hand over at all stays exactly as saved (the report counts it as held back, it is
+  never taken for deleted) and the other posts are compared as usual. If Telegram fails for everything, the look is given up
+  with one line in the log (no traceback) and the report says so, nothing is changed, and the next check tries again; after
+  three such looks of a channel in a row the owners get one message (at most once a day).
 - Posts you forget with "Only forget it in the bot" are not picked up again, not even by the older-posts reading. Polls,
   stickers and other kinds My posts can't hold are left alone and only counted.
 - The older posts are found by reading message ids one range after the other (Telegram has no list of a channel's
@@ -731,3 +737,5 @@ bot-first, userbot-second edit of `/replace` and My posts. `tests/test_dbpublish
 the wait for the Share URL button (a fake clock: never less than 10 seconds), the userbot looking, the channel taken from the message, the
 templates (formatting, emoji offsets) and `/autopublish`; `tests/test_dblink.py` the link-only request; `tests/test_dbdelete.py` the deletion of such a post: the message, the bot and
 the userbot deleting, what is left alone (posts not published automatically, the Database Channel) and every reason it reports.
+`tests/test_sync_stuck.py` covers Telegram failing while the sync reads a channel: the repeated read, finding the one post that
+breaks a request, nothing being taken for deleted on half a look, the quiet report and the message to the owners.
