@@ -37,9 +37,9 @@ from ..common import (
 from ..db import utcnow
 from ..expiry import human, parse_duration, stamp
 from ..richmsg import block_count, block_labels, is_block_invalid, refused_blocks, rich_of
-from ..tgutil import esc, explain_rpc, flood_retry, peer_of
+from ..tgutil import build_markup, de_entities, edit_raw, esc, explain_rpc, flood_retry, peer_of
 from ..ui import CANCEL
-from .panel import markup_note, read_content
+from .panel import is_rich_how, markup_note, read_content
 
 log = logging.getLogger(__name__)
 
@@ -58,6 +58,8 @@ class BroadcastDraft:
     buttons: list
     ttl: Optional[int]  # seconds until it is deleted again; None = it stays
     created: float = field(default_factory=time.monotonic)
+    link_preview: bool = False  # a text message shows the preview of its link, like any Telegram message (the owner can turn it off)
+    echo: int = 0  # the preview message the owner sees, so that turning the link preview on or off can change it
 
 
 @dataclass
@@ -69,6 +71,11 @@ class BroadcastResult:
     failed: list = field(default_factory=list)  # [(channel, reason)]
 
 
+def previewable(content) -> bool:
+    """Only a plain text message has a link preview: not a post with a file, and not a rich message."""
+    return not content.get("media_kind") and not is_rich_how(getattr(content, "how", None))
+
+
 def shape_of(draft: BroadcastDraft) -> SimpleNamespace:
     c = draft.content
     return SimpleNamespace(
@@ -77,7 +84,7 @@ def shape_of(draft: BroadcastDraft) -> SimpleNamespace:
         buttons=draft.buttons,
         media_kind=c.get("media_kind"),
         media_file_id=c.get("media_file_id"),
-        link_preview=False,
+        link_preview=draft.link_preview,
     )
 
 
@@ -108,7 +115,7 @@ async def send_broadcast(ctx: Ctx, chans: list, draft: BroadcastDraft, *, delay:
             media_kind=shape.media_kind,
             media_file_id=shape.media_file_id,
             buttons=shape.buttons,
-            link_preview=False,
+            link_preview=shape.link_preview,
             sent_at=utcnow(),
         )
         res.sent.append((ch, sent.id))
@@ -123,6 +130,22 @@ async def send_broadcast(ctx: Ctx, chans: list, draft: BroadcastDraft, *, delay:
         if n < len(chans):
             await asyncio.sleep(delay)
     return res
+
+
+def confirm_view(draft: BroadcastDraft, token: str, chans: list) -> tuple:
+    """The question under the preview: its text and its buttons."""
+    names = "\n".join(f"• {esc(c.title)}" for c in chans[:15]) + (f"\n• … and {len(chans) - 15} more" if len(chans) > 15 else "")
+    when = (
+        f"⏳ Deleted again {human(draft.ttl)} after sending."
+        if draft.ttl
+        else "📌 Permanent (no time given)."
+    )
+    text = f"👆 That is the message. Send it to <b>{len(chans)}</b> channel(s)?\n{names}\n\n{when}"
+    rows = [[Button.inline("📣 Send to all channels", f"brc:{token}")]]
+    if previewable(draft.content):
+        rows.append([Button.inline(f"🔗 Link preview: {'on' if draft.link_preview else 'off'}", f"brl:{token}")])
+    rows.append([Button.inline("✖️ Cancel", f"brn:{token}")])
+    return text, rows
 
 
 def report(res: BroadcastResult, total: int) -> str:
@@ -183,14 +206,16 @@ def register(ctx: Ctx) -> None:
 
     async def confirm_step(event, st, rows: list) -> None:
         uid = event.sender_id
-        draft = BroadcastDraft(user=uid, content=st["content"], buttons=rows, ttl=st["ttl"])
+        draft = BroadcastDraft(
+            user=uid, content=st["content"], buttons=rows, ttl=st["ttl"], link_preview=previewable(st["content"])
+        )
         chans = await db.list_channels()
         if not chans:
             clear_state(ctx, uid)
             raise UserError("No channels any more. Register one with /addchannel first.")
         shape = shape_of(draft)
         try:
-            await send_post(client, await event.get_input_chat(), shape)  # the preview
+            draft.echo = (await send_post(client, await event.get_input_chat(), shape)).id  # the preview
         except errors.RPCError as e:
             rich, which = rich_of(shape), ""
             if rich is not None and rich.fmt == "blocks" and is_block_invalid(e):  # name the blocks Telegram won't take
@@ -201,17 +226,8 @@ def register(ctx: Ctx) -> None:
         token = secrets.token_hex(4)
         ctx.pending[token] = draft
         clear_state(ctx, uid)
-        names = "\n".join(f"• {esc(c.title)}" for c in chans[:15]) + (f"\n• … and {len(chans) - 15} more" if len(chans) > 15 else "")
-        when = (
-            f"⏳ Deleted again {human(draft.ttl)} after sending."
-            if draft.ttl
-            else "📌 Permanent (no time given)."
-        )
-        await say(
-            event,
-            f"👆 That is the message. Send it to <b>{len(chans)}</b> channel(s)?\n{names}\n\n{when}",
-            [[Button.inline("📣 Send to all channels", f"brc:{token}")], [Button.inline("✖️ Cancel", f"brn:{token}")]],
-        )
+        text, kb = confirm_view(draft, token, chans)
+        await say(event, text, kb)
 
     @on_text(ctx, "bc_buttons")
     async def h_buttons(event, st):
@@ -232,6 +248,31 @@ def register(ctx: Ctx) -> None:
         if not st or st.get("mode") != "bc_buttons":
             raise UserError("That step is no longer active. Start again with /broadcast.")
         await confirm_step(event, st, [])
+
+    @on_cb(ctx, "brl")
+    async def cb_link_preview(event, parts):
+        require_owner(ctx, event)
+        draft = ctx.pending.get(parts[0])
+        if not isinstance(draft, BroadcastDraft) or draft.user != event.sender_id or not previewable(draft.content):
+            raise UserError("That broadcast has expired. Start again with /broadcast.")
+        chans = await db.list_channels()
+        shape = shape_of(draft)
+        shape.link_preview = not draft.link_preview
+        peer = await event.get_input_chat()
+        try:  # the preview message changes first: the owner sees what will be sent
+            await flood_retry(
+                lambda: edit_raw(
+                    client, peer, draft.echo, text=shape.text, entities=de_entities(shape.entities),
+                    markup=build_markup(shape.buttons), preview=shape.link_preview,
+                )
+            )
+        except errors.MessageNotModifiedError:
+            pass
+        except errors.RPCError as e:
+            raise UserError("❌ " + explain_rpc(e))
+        draft.link_preview = shape.link_preview
+        text, kb = confirm_view(draft, parts[0], chans)
+        await show(event, text, kb)
 
     @on_cb(ctx, "brn")
     async def cb_cancel(event, parts):

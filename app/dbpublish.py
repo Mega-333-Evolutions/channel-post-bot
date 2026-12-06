@@ -23,6 +23,15 @@ Deleting: the "Delete post" button of the autorename bot writes "Delete the publ
 (Channel / Message / File / Ref lines: the channel and the message id of the post, as this bot reported them). This bot then
 deletes that post in the channel - only one it published by itself - and in My posts, and answers "Post deleted successfully"
 (also when the post was already gone) or "Deletion failed: <why>".
+
+Two more questions, asked before an episode is uploaded again (episodes.py explains how the season is found):
+
+    Check if the episode is already uploaded    Channel / Title / Season / Episode / File / Ref lines
+        -> "Message received" at once, then "Episode check finished" (Found: yes - and where the post is - or Found: no)
+           or "Check failed: <why>". It only reads, so it does not wait for the lock a publication holds.
+    Replace the link of the published post      Channel / Message / Episode / Post / File / Ref lines (the post of the series
+        channel to change, and the new file's post in the Database Channel) -> the link of that post's episode button becomes
+        the Share URL link of the new file; "Post updated successfully" or "Replacement failed: <why>". Nothing is published.
 """
 from __future__ import annotations
 
@@ -40,13 +49,15 @@ from telethon import errors, types
 from telethon.helpers import add_surrogate, del_surrogate
 
 from .buttons import norm_url
+from .buttons_sync import ButtonsNotShown, ensure_markup
 from .common import Ctx, send_post
 from .config import MIN_SHARE_URL_WAIT
 from .db import utcnow
+from .episodes import Problem, find_episode, parse_title, pick_button, read_post, relinked
 from .linkswap import apply_span_replacements
-from .replace_engine import fetch_messages, get_top_id, is_skippable
+from .replace_engine import TelegramStuck, fetch_messages, get_top_id, is_skippable
 from .repost_engine import delete_batch, gone_ids
-from .tgutil import button_url, de_entities, explain_rpc, peer_of, post_link, ser_entities
+from .tgutil import button_url, de_entities, explain_rpc, peer_of, post_link, ser_entities, ser_markup
 from .userbot import UserbotError, delete_problem_text
 
 log = logging.getLogger(__name__)
@@ -65,6 +76,8 @@ BUTTON_SHOWN = 64  # a button name is cut at this length when the post is made
 _NOTICE_RX = re.compile(r"(?i)file\s+uploaded\s+to\s+the\s+database\s+channel")
 _DELETE_RX = re.compile(r"(?i)\A\s*delete\s+the\s+published\s+post\b")  # the first words of the message, not anywhere in it
 _LINK_RX = re.compile(r"(?i)\A\s*get\s+the\s+share\s+url\b")
+_CHECK_RX = re.compile(r"(?i)\A\s*check\s+if\s+the\s+episode\s+is\s+already\s+uploaded\b")
+_REPLACE_RX = re.compile(r"(?i)\A\s*replace\s+the\s+link\s+of\s+the\s+published\s+post\b")
 _SHARE_RX = re.compile(r"(?i)\bshare\s*url\b")
 _SHARE_LINK_RX = re.compile(r"(?i)^https?://(?:t\.me|telegram\.me|telegram\.dog)/share(?:/url)?\?(.*)$")
 # {episode}, {episode number}, {episode_number}, {channel} (also {channel name}); spaces inside the braces do not matter
@@ -246,6 +259,149 @@ def delete_failed_text(reason: str, notice: Optional[DeleteNotice] = None) -> st
     return f"❌ Deletion failed: {reason[:600]}" + (f"\nFile: {notice.file}" if notice is not None and notice.file else "") + _tail(notice)
 
 
+# ------------------------------------------------------------------------------------- is the episode already posted?
+@dataclass
+class CheckNotice:
+    """The autorename bot asking whether an episode of a season is already posted in the channel of the series."""
+
+    channel: Optional[int] = None  # the channel of the series, as written (-100…); None when the message names none
+    channel_raw: str = ""  # what stood after "Channel:" (shown when it is not an id)
+    title: str = ""  # the series as the format of the autorename bot writes it ("Black Clover"); it may carry its season
+    season: Optional[int] = None  # the "Season:" line; None when there is none (then the title's own season counts, else 1)
+    season_raw: str = ""  # what stood after "Season:" (shown when it is no number)
+    episode: Optional[int] = None  # "08" -> 8; None when the line is missing or no number
+    episode_raw: str = ""  # as written ("08")
+    file: str = ""
+    ref: str = ""
+
+
+def parse_check_notice(text: Optional[str]) -> Optional[CheckNotice]:
+    """"Check if the episode is already uploaded", then Channel / Title / Season / Episode / File / Ref lines; None for anything else."""
+    if not _CHECK_RX.search(text or ""):
+        return None
+    channel_raw, season_raw = _field(text, "channel"), _field(text, "season")
+    episode_raw = " ".join(_field(text, "episode").split())[:30]
+    return CheckNotice(
+        channel=chat_number(channel_raw),
+        channel_raw=channel_raw[:60],
+        title=" ".join(_field(text, "title").split())[:200],
+        season=int(season_raw) if re.fullmatch(r"\d{1,3}", season_raw) else None,
+        season_raw=season_raw[:30],
+        episode=int(episode_raw) if re.fullmatch(r"\d{1,4}", episode_raw) else None,
+        episode_raw=episode_raw,
+        file=_field(text, "file"),
+        ref=_field(text, "ref")[:40],
+    )
+
+
+@dataclass
+class ReplaceNotice:
+    """The autorename bot asking for the link of a published episode post to become the link of a new file."""
+
+    channel: Optional[int] = None
+    channel_raw: str = ""
+    message_id: Optional[int] = None  # the post to change (the "Message:" line of the check's answer)
+    episode: Optional[int] = None
+    episode_raw: str = ""
+    post_id: Optional[int] = None  # the new file in the Database Channel: its 🔁 Share URL button holds the new link
+    file: str = ""
+    ref: str = ""
+
+
+def parse_replace_notice(text: Optional[str]) -> Optional[ReplaceNotice]:
+    """"Replace the link of the published post", then Channel / Message / Episode / Post / File / Ref lines; None for anything else."""
+    if not _REPLACE_RX.search(text or ""):
+        return None
+    channel_raw, message, post = _field(text, "channel"), _field(text, "message"), _field(text, "post")
+    episode_raw = " ".join(_field(text, "episode").split())[:30]
+    return ReplaceNotice(
+        channel=chat_number(channel_raw),
+        channel_raw=channel_raw[:60],
+        message_id=int(message) if re.fullmatch(r"\d{1,12}", message) else None,
+        episode=int(episode_raw) if re.fullmatch(r"\d{1,4}", episode_raw) else None,
+        episode_raw=episode_raw,
+        post_id=int(post) if re.fullmatch(r"\d{1,12}", post) else None,
+        file=_field(text, "file"),
+        ref=_field(text, "ref")[:40],
+    )
+
+
+def check_received_text(notice: Optional[CheckNotice] = None) -> str:
+    return "📥 Message received - looking for the episode in the channel…" + _tail(notice)
+
+
+@dataclass
+class Checked:
+    channel: Any
+    season: int
+    episode: str  # as asked ("08")
+    found: Any = None  # episodes.Found; None when the episode is not (usably) there
+    notes: list = field(default_factory=list)
+    file: str = ""
+
+
+def checked_text(c: Checked, notice: Optional[CheckNotice] = None) -> str:
+    lines = ["🔎 Episode check finished", f"Found: {'yes' if c.found is not None else 'no'}", f"Channel: {c.channel.title}", f"Season: {c.season}"]
+    if c.found is not None:
+        post, button = c.found.post, c.found.button
+        lines += [
+            f"Banner: {c.found.banner.shown}",
+            f"Episode: {c.episode}",
+            f"Message: {post.id}",
+            f"Post: {post_link(c.channel, post.id)}",
+            f"Button: {' '.join(button[2].split())} → {button[3]}",
+        ]
+    else:
+        lines.append(f"Episode: {c.episode}")
+    note = " ".join(" ".join(c.notes).split())
+    if note:
+        lines.append(f"Note: {note}")
+    if c.file:
+        lines.append(f"File: {c.file}")
+    return "\n".join(lines) + _tail(notice)
+
+
+def check_failed_text(reason: str, notice: Optional[CheckNotice] = None) -> str:
+    reason = " ".join((reason or "unknown reason").split())
+    return f"❌ Check failed: {reason[:600]}" + (f"\nFile: {notice.file}" if notice is not None and notice.file else "") + _tail(notice)
+
+
+def replace_received_text(notice: Optional[ReplaceNotice] = None) -> str:
+    return "📥 Message received - replacing the link…" + _tail(notice)
+
+
+@dataclass
+class Replaced:
+    channel: Any
+    message_id: int  # the post that got the new link
+    link: str  # ... as a link
+    label: str  # the button that got it
+    url: str  # ... and the new link
+    episode: str = ""
+    file: str = ""
+    notes: list = field(default_factory=list)
+
+
+def replaced_text(r: Replaced, notice: Optional[ReplaceNotice] = None) -> str:
+    lines = [
+        "🔄 Post updated successfully",
+        f"Channel: {r.channel.title}",
+        f"Post: {r.link}",
+        f"Message: {r.message_id}",
+        f"Button: {' '.join(r.label.split())} → {r.url}",
+    ]
+    lines.append(f"Episode: {r.episode}")
+    lines += [f"ℹ️ {n}" for n in r.notes]
+    if r.file:
+        lines.append(f"File: {r.file}")
+    return "\n".join(lines) + _tail(notice)
+
+
+def replace_failed_text(reason: str, notice: Optional[ReplaceNotice] = None) -> str:
+    reason = " ".join((reason or "unknown reason").split())
+    return f"❌ Replacement failed: {reason[:600]}" + (f"\nFile: {notice.file}" if notice is not None and notice.file else "") + _tail(notice)
+
+
 # ------------------------------------------------------------------------------------------------ chat ids, names
 def channel_id_of(value: int) -> int:
     """The id the database keeps for a channel, from the id as Telegram apps write it (-100…); a bare id stays as it is."""
@@ -421,14 +577,22 @@ class AutoPublisher:
     async def handle(self, event: Any) -> None:
         """A message of the autorename bot in the communication chat."""
         text = getattr(event, "raw_text", None)
+        check = parse_check_notice(text)
+        replacement = parse_replace_notice(text)
         notice = parse_notice(text)
         removal = None if notice is not None else parse_delete_notice(text)
         lookup = None if notice is not None or removal is not None else parse_link_notice(text)
-        if (notice is None and removal is None and lookup is None) or event.id in self._handled:
+        if (check is None and replacement is None and notice is None and removal is None and lookup is None) or event.id in self._handled:
             return  # something else it says, or the same notice again
         self._handled[event.id] = None
         while len(self._handled) > KEEP_NOTICES:
             self._handled.popitem(last=False)
+        if check is not None:
+            await self._check(event, check)
+            return
+        if replacement is not None:
+            await self._replace(event, replacement)
+            return
         if removal is not None:
             await self._remove(event, removal)
             return
@@ -446,6 +610,34 @@ class AutoPublisher:
             except Exception as e:  # noqa: BLE001 - the autorename bot must always get an answer
                 log.exception("automatic publishing failed")
                 text = failed_text(f"something went wrong inside the bot ({type(e).__name__}: {str(e)[:150]})", notice)
+        await self._answer(event, text)
+
+    async def _check(self, event: Any, notice: CheckNotice) -> None:
+        """"Is this episode already posted?": "received" at once, then what the channel shows. It only reads, so it does not
+        wait for the lock a publication holds."""
+        await self._answer(event, check_received_text(notice))
+        try:
+            text = checked_text(await self.check_episode(notice), notice)
+        except Failure as f:
+            log.info("episode check: %s", f)
+            text = check_failed_text(str(f), notice)
+        except Exception as e:  # noqa: BLE001 - the autorename bot must always get an answer
+            log.exception("episode check failed")
+            text = check_failed_text(f"something went wrong inside the bot ({type(e).__name__}: {str(e)[:150]})", notice)
+        await self._answer(event, text)
+
+    async def _replace(self, event: Any, notice: ReplaceNotice) -> None:
+        """A request to give a published post the link of a new file: "received", then "updated" or why not."""
+        await self._answer(event, replace_received_text(notice))
+        async with self.lock:
+            try:
+                text = replaced_text(await self.replace_link(notice), notice)
+            except Failure as f:
+                log.info("replacing a link: %s", f)
+                text = replace_failed_text(str(f), notice)
+            except Exception as e:  # noqa: BLE001 - the autorename bot must always get an answer
+                log.exception("replacing a link failed")
+                text = replace_failed_text(f"something went wrong inside the bot ({type(e).__name__}: {str(e)[:150]})", notice)
         await self._answer(event, text)
 
     async def _remove(self, event: Any, notice: DeleteNotice) -> None:
@@ -526,11 +718,83 @@ class AutoPublisher:
             done.notes.append("The Share URL button was read through the userbot.")
         return done
 
+    async def check_episode(self, notice: CheckNotice) -> Checked:
+        """Is that episode of that season posted in the channel of the series?  The season comes from the banner posts of the
+        channel (see episodes.py); the channel is read live, nothing is changed."""
+        ch = await self._target_channel(notice, action="check")
+        if notice.episode is None:
+            shown = f" (it says “{notice.episode_raw}”)" if notice.episode_raw else ""
+            raise Failure(f"The message has no usable “Episode:” line{shown}: it has to be a number.")
+        if notice.season_raw and notice.season is None:
+            raise Failure(f"The “Season:” line of the message (“{notice.season_raw}”) is not a number.")
+        own = parse_title(notice.title).season  # "Black Clover Season 2" says it itself
+        season = notice.season if notice.season is not None else own if own is not None else 1
+        try:
+            out = await find_episode(self.ctx, ch, asked=notice.title, season=season, episode=notice.episode, clock=self._clock)
+        except Problem as p:
+            raise Failure(str(p))
+        found = out.found
+        return Checked(ch, season, notice.episode_raw, found, found.notes if found is not None else out.notes, notice.file)
+
+    async def replace_link(self, notice: ReplaceNotice) -> Replaced:
+        """Give the episode button of a published post the link of a new file. The post is read live and must still show that
+        episode; only the link of that one button changes (never a new post, never another button)."""
+        ctx = self.ctx
+        ch = await self._target_channel(notice, action="replace")
+        mid = notice.message_id
+        if not mid:
+            raise Failure("The message does not say which post to change: it has no “Message:” line.")
+        if notice.episode is None:
+            raise Failure("The message does not say which episode the post is for: it has no usable “Episode:” line.")
+        if not notice.post_id:
+            raise Failure("The message does not say which post of the Database Channel holds the new file: it has no “Post:” line.")
+        ep = notice.episode_raw
+        seen = await self._wait_for_share(await self._database_channel(), Notice(post_id=notice.post_id))
+        link = norm_url(file_link(seen.found[1]))
+        if not link:
+            raise Failure(f"The 🔁 Share URL button of that post has a link I cannot use: {seen.found[1][:150]}")
+        peer = peer_of(ch)
+        try:
+            (m,) = await fetch_messages(ctx.client, peer, [mid])
+        except errors.RPCError as e:
+            raise Failure(f"I could not look at the post in “{ch.title}”: {explain_rpc(e)}")
+        except TelegramStuck as e:
+            raise Failure(str(e))
+        if is_skippable(m):
+            raise Failure(f"Message {mid} of “{ch.title}” is not in the channel any more, so there is nothing to change.")
+        post = read_post(m)
+        if not post.buttons or notice.episode not in post.episodes:
+            raise Failure(f"Message {mid} of “{ch.title}” does not show episode {ep} (any more), so I did not change it.")
+        button = pick_button(post, notice.episode)
+        if button is None:
+            raise Failure(f"Message {mid} of “{ch.title}” has no link button that is clearly the one of episode {ep}, so I did not change it.")
+        markup = relinked(m.reply_markup, button[0], button[1], link)
+        try:
+            how = await ensure_markup(ctx.client, peer, mid, markup)
+        except LookupError:
+            raise Failure(f"Message {mid} of “{ch.title}” is not in the channel any more, so there is nothing to change.")
+        except ButtonsNotShown:
+            raise Failure(f"Telegram accepted the change, but the post in “{ch.title}” still shows its old link.")
+        except errors.RPCError as e:
+            raise Failure(f"Telegram refused to change the post in “{ch.title}”: {explain_rpc(e)}")
+        except TelegramStuck as e:
+            raise Failure(str(e))
+        done = Replaced(ch, mid, post_link(ch, mid), button[2], link, ep, notice.file)
+        if how == "fine":
+            done.notes.append("The post already had this link.")
+        if seen.via == "userbot":
+            done.notes.append("The Share URL button was read through the userbot.")
+        try:
+            await ctx.db.update_post_by_message(ch.id, mid, buttons=ser_markup(markup))
+        except Exception:  # noqa: BLE001 - the channel is right; the next sync corrects the saved copy
+            log.warning("could not save the new link of %s/%s", ch.id, mid, exc_info=True)
+        return done
+
     async def delete(self, notice: DeleteNotice) -> Deleted:
         """Delete a post this bot made by itself: in its channel (the userbot takes over where Telegram refuses the bot, as in
         My posts) and in My posts. A post that is gone from the channel and from My posts counts as deleted."""
         ctx, db = self.ctx, self.ctx.db
-        ch = await self._target_channel(notice, deleting=True)
+        ch = await self._target_channel(notice, action="delete")
         mid = notice.message_id
         if not mid:
             raise Failure("The message does not say which post to delete: it has no “Message:” line.")
@@ -570,13 +834,17 @@ class AutoPublisher:
             done.notes.append("The bot was not allowed to delete it, so the userbot did.")
         return done
 
-    async def _target_channel(self, notice: Any, *, deleting: bool = False) -> Any:
-        """The channel the message names: connected to this bot, switched on, and not the Database Channel itself."""
+    async def _target_channel(self, notice: Any, *, action: str = "post") -> Any:
+        """The channel the message names: connected to this bot, switched on, and not the Database Channel itself.
+        `action` (post, delete, check or replace) only decides how a refusal is worded."""
+        deleting = action == "delete"
         if notice.channel is None:
             if notice.channel_raw:
                 raise Failure(f"The message names “{notice.channel_raw}” as the channel, which is not a channel id (like -1001234567890).")
             if deleting:
                 raise Failure("The message does not say which channel the post is in: it has no “Channel:” line.")
+            if action in ("check", "replace"):
+                raise Failure("The message does not say which channel the episode is in: it has no “Channel:” line.")
             raise Failure(
                 "The message does not say which channel to post in: it has no “Channel:” line "
                 "(the Channel option of the format the episode was renamed with)."
@@ -586,13 +854,15 @@ class AutoPublisher:
             raise Failure(
                 "The channel in the message is the Database Channel itself - this bot only deletes the posts it made in the channel of the series."
                 if deleting
+                else "The channel in the message is the Database Channel itself - the episode is posted in the channel of the series, look there."
+                if action in ("check", "replace")
                 else "The channel in the message is the Database Channel itself - the post has to go to the channel of the series."
             )
         ch = await self.ctx.db.get_channel(cid)
         if ch is None or not ch.active:
             raise Failure(
                 f"The channel {notice.channel} is not connected to this bot (/channels lists the connected ones, /addchannel adds one), "
-                f"so I cannot {'delete' if deleting else 'post'} there."
+                f"so I cannot {({'delete': 'delete', 'check': 'look', 'replace': 'change the post'}).get(action, 'post')} there."
             )
         return ch
 
