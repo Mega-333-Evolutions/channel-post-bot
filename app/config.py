@@ -119,6 +119,7 @@ class Config:
     comm_chat: Optional[int] = None  # the chat the autorename bot and this bot talk in (COMMUNICATION_CHAT)
     autorename_bot_id: int = DEFAULT_AUTORENAME_BOT_ID  # the only account whose messages in that chat are acted on
     share_url_wait: float = DEFAULT_SHARE_URL_WAIT  # seconds to wait for the 🔁 Share URL button of a new Database Channel post
+    replaced_notice: str = ""  # the text of the notice under a replaced episode (REPLACED_NOTICE, {episode} in it); empty = the default one
 
     @property
     def auto_publish(self) -> bool:
@@ -174,4 +175,5 @@ def load_config() -> Config:
         comm_chat=_chat_ref("COMMUNICATION_CHAT"),
         autorename_bot_id=_chat_ref("AUTORENAME_BOT_ID") or DEFAULT_AUTORENAME_BOT_ID,
         share_url_wait=_wait_seconds("SHARE_URL_WAIT_SECONDS"),
+        replaced_notice=(os.getenv("REPLACED_NOTICE") or "").strip().replace("\\n", "\n")[:1000],
     )

@@ -36,6 +36,7 @@ from ..common import (
 )
 from ..db import utcnow
 from ..repost_engine import delete_batch
+from ..replaced import clear_notice
 from ..richmsg import (
     block_count,
     block_labels,
@@ -472,6 +473,7 @@ def register(ctx: Ctx) -> None:
             raise UserError("❌ " + explain_rpc(e) + "\nThe post was NOT published.")
         await db.release_slot(ch.id, sent.id, keep_pid=post.id)  # the sync may have picked the message up a moment ago
         post = await db.update_post(post.id, status="sent", message_id=sent.id, sent_at=utcnow())
+        await clear_notice(ctx, ch)  # something new is posted: the notice about a replaced episode goes
         await show(
             event,
             f"✅ <b>Published</b> in <b>{esc(ch.title)}</b>\n<a href=\"{post_link(ch, sent.id)}\">Open the post</a>",

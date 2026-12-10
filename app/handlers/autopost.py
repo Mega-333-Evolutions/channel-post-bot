@@ -40,6 +40,7 @@ from ..common import (
     show,
 )
 from ..db import utcnow
+from ..replaced import clear_notice
 from ..tgutil import esc, explain_rpc, flood_retry, get_rights, peer_of
 from .masslinks import begin_queue
 
@@ -96,6 +97,8 @@ async def post_series(ctx: Ctx, ch, ranges: list, user_id: int, *, delay: float 
             await progress(n)
         if n < len(ranges):
             await asyncio.sleep(delay)
+    if res.posts:
+        await clear_notice(ctx, ch)  # something new is posted: the notice about a replaced episode goes
     return res
 
 

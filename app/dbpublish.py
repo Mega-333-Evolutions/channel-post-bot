@@ -32,6 +32,12 @@ Two more questions, asked before an episode is uploaded again (episodes.py expla
     Replace the link of the published post      Channel / Message / Episode / Post / File / Ref lines (the post of the series
         channel to change, and the new file's post in the Database Channel) -> the link of that post's episode button becomes
         the Share URL link of the new file; "Post updated successfully" or "Replacement failed: <why>". Nothing is published.
+        The notice of the channel under an earlier replaced episode is deleted (see replaced.py).
+    Announce the replaced episode               Channel / Title / Season / Episode / Notify / File / Ref lines: after a replacement
+        the owner decides whether the subscribers are told.  Notify: yes -> the post that has the episode is looked for in the channel
+        (as the check does) and the notice "Episode 05 has been replaced ..." is posted as a reply to it; "Notice sent successfully".
+        Notify: no -> only the channel's earlier notice is deleted (another episode was replaced); "Notice cleared".  A failure is
+        "Notice failed: <why>".  A channel has at most one notice: it is deleted when something new is posted in it too.
 """
 from __future__ import annotations
 
@@ -42,7 +48,7 @@ import time
 import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 from urllib.parse import unquote
 
 from telethon import errors, types
@@ -56,6 +62,7 @@ from .db import utcnow
 from .episodes import Problem, find_episode, parse_title, pick_button, read_post, relinked
 from .linkswap import apply_span_replacements
 from .replace_engine import TelegramStuck, fetch_messages, get_top_id, is_skippable
+from .replaced import clear_notice, send_notice
 from .repost_engine import delete_batch, gone_ids
 from .tgutil import button_url, de_entities, explain_rpc, peer_of, post_link, ser_entities, ser_markup
 from .userbot import UserbotError, delete_problem_text
@@ -78,6 +85,7 @@ _DELETE_RX = re.compile(r"(?i)\A\s*delete\s+the\s+published\s+post\b")  # the fi
 _LINK_RX = re.compile(r"(?i)\A\s*get\s+the\s+share\s+url\b")
 _CHECK_RX = re.compile(r"(?i)\A\s*check\s+if\s+the\s+episode\s+is\s+already\s+uploaded\b")
 _REPLACE_RX = re.compile(r"(?i)\A\s*replace\s+the\s+link\s+of\s+the\s+published\s+post\b")
+_ANNOUNCE_RX = re.compile(r"(?i)\A\s*announce\s+the\s+replaced\s+episode\b")
 _SHARE_RX = re.compile(r"(?i)\bshare\s*url\b")
 _SHARE_LINK_RX = re.compile(r"(?i)^https?://(?:t\.me|telegram\.me|telegram\.dog)/share(?:/url)?\?(.*)$")
 # {episode}, {episode number}, {episode_number}, {channel} (also {channel name}); spaces inside the braces do not matter
@@ -402,6 +410,90 @@ def replace_failed_text(reason: str, notice: Optional[ReplaceNotice] = None) -> 
     return f"❌ Replacement failed: {reason[:600]}" + (f"\nFile: {notice.file}" if notice is not None and notice.file else "") + _tail(notice)
 
 
+# ------------------------------------------------------------------------------------ telling the subscribers it was replaced
+@dataclass
+class AnnounceNotice:
+    """The autorename bot after a replacement: the owner wants the subscribers told (``Notify: yes``: a notice under the post that has the
+    episode) or not (``Notify: no``: only the channel's earlier notice goes)."""
+
+    channel: Optional[int] = None
+    channel_raw: str = ""
+    title: str = ""
+    season: Optional[int] = None
+    season_raw: str = ""
+    episode: Optional[int] = None
+    episode_raw: str = ""
+    notify: Optional[bool] = None  # the "Notify:" line; None when it is missing or neither yes nor no
+    notify_raw: str = ""
+    file: str = ""
+    ref: str = ""
+
+
+_YES, _NO = {"yes", "y", "true", "1", "on"}, {"no", "n", "false", "0", "off"}
+
+
+def parse_announce_notice(text: Optional[str]) -> Optional[AnnounceNotice]:
+    """"Announce the replaced episode", then Channel / Title / Season / Episode / Notify / File / Ref lines; None for anything else."""
+    if not _ANNOUNCE_RX.search(text or ""):
+        return None
+    channel_raw, season_raw = _field(text, "channel"), _field(text, "season")
+    episode_raw = " ".join(_field(text, "episode").split())[:30]
+    notify_raw = " ".join(_field(text, "notify").split())[:30]
+    return AnnounceNotice(
+        channel=chat_number(channel_raw),
+        channel_raw=channel_raw[:60],
+        title=" ".join(_field(text, "title").split())[:200],
+        season=int(season_raw) if re.fullmatch(r"\d{1,3}", season_raw) else None,
+        season_raw=season_raw[:30],
+        episode=int(episode_raw) if re.fullmatch(r"\d{1,4}", episode_raw) else None,
+        episode_raw=episode_raw,
+        notify=True if notify_raw.lower() in _YES else False if notify_raw.lower() in _NO else None,
+        notify_raw=notify_raw,
+        file=_field(text, "file"),
+        ref=_field(text, "ref")[:40],
+    )
+
+
+def announce_received_text(notice: Optional[AnnounceNotice] = None) -> str:
+    if notice is not None and notice.notify is False:
+        return "📥 Message received - clearing the channel's earlier notice…" + _tail(notice)
+    return "📥 Message received - posting the notice…" + _tail(notice)
+
+
+@dataclass
+class Announced:
+    channel: Any
+    episode: str  # as asked ("08")
+    sent: bool  # a new notice was posted (False: only the earlier one was deleted)
+    message_id: int = 0  # the new notice
+    post_id: int = 0  # the post it replies to
+    notes: list = field(default_factory=list)
+    file: str = ""
+
+
+def announced_text(a: Announced, notice: Optional[AnnounceNotice] = None) -> str:
+    if a.sent:
+        lines = [
+            "📣 Notice sent successfully",
+            f"Channel: {a.channel.title}",
+            f"Post: {post_link(a.channel, a.post_id)}",
+            f"Message: {a.post_id}",
+            f"Notice: {post_link(a.channel, a.message_id)}",
+            f"Episode: {a.episode}",
+        ]
+    else:
+        lines = ["🧹 Notice cleared", f"Channel: {a.channel.title}"]
+    lines += [f"ℹ️ {n}" for n in a.notes]
+    if a.file:
+        lines.append(f"File: {a.file}")
+    return "\n".join(lines) + _tail(notice)
+
+
+def announce_failed_text(reason: str, notice: Optional[AnnounceNotice] = None) -> str:
+    reason = " ".join((reason or "unknown reason").split())
+    return f"❌ Notice failed: {reason[:600]}" + (f"\nFile: {notice.file}" if notice is not None and notice.file else "") + _tail(notice)
+
+
 # ------------------------------------------------------------------------------------------------ chat ids, names
 def channel_id_of(value: int) -> int:
     """The id the database keeps for a channel, from the id as Telegram apps write it (-100…); a bare id stays as it is."""
@@ -579,10 +671,13 @@ class AutoPublisher:
         text = getattr(event, "raw_text", None)
         check = parse_check_notice(text)
         replacement = parse_replace_notice(text)
+        announcement = parse_announce_notice(text)
         notice = parse_notice(text)
         removal = None if notice is not None else parse_delete_notice(text)
         lookup = None if notice is not None or removal is not None else parse_link_notice(text)
-        if (check is None and replacement is None and notice is None and removal is None and lookup is None) or event.id in self._handled:
+        if (
+            check is None and replacement is None and announcement is None and notice is None and removal is None and lookup is None
+        ) or event.id in self._handled:
             return  # something else it says, or the same notice again
         self._handled[event.id] = None
         while len(self._handled) > KEEP_NOTICES:
@@ -592,6 +687,9 @@ class AutoPublisher:
             return
         if replacement is not None:
             await self._replace(event, replacement)
+            return
+        if announcement is not None:
+            await self._announce(event, announcement)
             return
         if removal is not None:
             await self._remove(event, removal)
@@ -638,6 +736,20 @@ class AutoPublisher:
             except Exception as e:  # noqa: BLE001 - the autorename bot must always get an answer
                 log.exception("replacing a link failed")
                 text = replace_failed_text(f"something went wrong inside the bot ({type(e).__name__}: {str(e)[:150]})", notice)
+        await self._answer(event, text)
+
+    async def _announce(self, event: Any, notice: AnnounceNotice) -> None:
+        """A request to tell the subscribers an episode was replaced: "received", then "sent" / "cleared" or why not."""
+        await self._answer(event, announce_received_text(notice))
+        async with self.lock:
+            try:
+                text = announced_text(await self.announce(notice), notice)
+            except Failure as f:
+                log.info("announcing a replaced episode: %s", f)
+                text = announce_failed_text(str(f), notice)
+            except Exception as e:  # noqa: BLE001 - the autorename bot must always get an answer
+                log.exception("announcing a replaced episode failed")
+                text = announce_failed_text(f"something went wrong inside the bot ({type(e).__name__}: {str(e)[:150]})", notice)
         await self._answer(event, text)
 
     async def _remove(self, event: Any, notice: DeleteNotice) -> None:
@@ -788,7 +900,52 @@ class AutoPublisher:
             await ctx.db.update_post_by_message(ch.id, mid, buttons=ser_markup(markup))
         except Exception:  # noqa: BLE001 - the channel is right; the next sync corrects the saved copy
             log.warning("could not save the new link of %s/%s", ch.id, mid, exc_info=True)
+        if how != "fine":  # an episode was replaced: the channel's notice about an earlier one is out of date
+            done.notes += await self._old_notice_notes(ch)
         return done
+
+    async def announce(self, notice: AnnounceNotice) -> Announced:
+        """An episode of the channel was replaced.  The channel's earlier notice goes - whatever is asked now, another episode was
+        replaced - and, for ``Notify: yes``, the post that has the episode (found like the check finds it) gets a new one as a reply.
+        A message that cannot be used changes nothing: it is read through before anything is deleted."""
+        ctx = self.ctx
+        ch = await self._target_channel(notice, action="announce")
+        if notice.notify is None:
+            shown = f" (it says “{notice.notify_raw}”)" if notice.notify_raw else ""
+            raise Failure(f"The message has no usable “Notify:” line{shown}: it has to be yes or no.")
+        if notice.notify:
+            if notice.episode is None:
+                shown = f" (it says “{notice.episode_raw}”)" if notice.episode_raw else ""
+                raise Failure(f"The message has no usable “Episode:” line{shown}: it has to be a number.")
+            if notice.season_raw and notice.season is None:
+                raise Failure(f"The “Season:” line of the message (“{notice.season_raw}”) is not a number.")
+        notes, problem = await self._old_notice(ch)
+        if not notice.notify:
+            if problem:  # deleting the earlier notice is all that was asked: when it stays, that is a failure
+                raise Failure(notes[0])
+            return Announced(ch, notice.episode_raw, False, notes=notes, file=notice.file)
+
+        def refused(reason: str) -> Failure:  # what was done on the way (the old notice is gone) is part of the answer
+            return Failure(" ".join([reason, *notes]))
+
+        own = parse_title(notice.title).season  # "Black Clover Season 2" says it itself
+        season = notice.season if notice.season is not None else own if own is not None else 1
+        try:
+            out = await find_episode(ctx, ch, asked=notice.title, season=season, episode=notice.episode, clock=self._clock)
+        except Problem as p:
+            raise refused(str(p))
+        if out.found is None:
+            why = " ".join(" ".join(out.notes).split())
+            raise refused(
+                f"I could not find episode {notice.episode_raw} of season {season} in “{ch.title}”, so there is no post to reply to."
+                + (f" {why}" if why else "")
+            )
+        post = out.found.post
+        try:
+            mid = await send_notice(ctx, ch, post.id, notice.episode_raw)
+        except errors.RPCError as e:
+            raise refused(f"Telegram refused the notice in “{ch.title}”: {explain_rpc(e)}")
+        return Announced(ch, notice.episode_raw, True, mid, post.id, notes + out.found.notes, notice.file)
 
     async def delete(self, notice: DeleteNotice) -> Deleted:
         """Delete a post this bot made by itself: in its channel (the userbot takes over where Telegram refuses the bot, as in
@@ -836,14 +993,14 @@ class AutoPublisher:
 
     async def _target_channel(self, notice: Any, *, action: str = "post") -> Any:
         """The channel the message names: connected to this bot, switched on, and not the Database Channel itself.
-        `action` (post, delete, check or replace) only decides how a refusal is worded."""
+        `action` (post, delete, check, replace or announce) only decides how a refusal is worded."""
         deleting = action == "delete"
         if notice.channel is None:
             if notice.channel_raw:
                 raise Failure(f"The message names “{notice.channel_raw}” as the channel, which is not a channel id (like -1001234567890).")
             if deleting:
                 raise Failure("The message does not say which channel the post is in: it has no “Channel:” line.")
-            if action in ("check", "replace"):
+            if action in ("check", "replace", "announce"):
                 raise Failure("The message does not say which channel the episode is in: it has no “Channel:” line.")
             raise Failure(
                 "The message does not say which channel to post in: it has no “Channel:” line "
@@ -855,14 +1012,14 @@ class AutoPublisher:
                 "The channel in the message is the Database Channel itself - this bot only deletes the posts it made in the channel of the series."
                 if deleting
                 else "The channel in the message is the Database Channel itself - the episode is posted in the channel of the series, look there."
-                if action in ("check", "replace")
+                if action in ("check", "replace", "announce")
                 else "The channel in the message is the Database Channel itself - the post has to go to the channel of the series."
             )
         ch = await self.ctx.db.get_channel(cid)
         if ch is None or not ch.active:
             raise Failure(
                 f"The channel {notice.channel} is not connected to this bot (/channels lists the connected ones, /addchannel adds one), "
-                f"so I cannot {({'delete': 'delete', 'check': 'look', 'replace': 'change the post'}).get(action, 'post')} there."
+                f"so I cannot {({'delete': 'delete', 'check': 'look', 'replace': 'change the post', 'announce': 'write'}).get(action, 'post')} there."
             )
         return ch
 
@@ -1004,5 +1161,16 @@ class AutoPublisher:
         await db.update_post(post.id, status="sent", message_id=sent.id, sent_at=utcnow())
         return Published(
             channel=ch, link=post_link(ch, sent.id), label=label, url=link, file=name or notice.file, episode=notice.episode,
-            message_id=sent.id,
+            message_id=sent.id, notes=await self._old_notice_notes(ch),  # something new is posted: the notice about a replacement goes
         )
+
+    async def _old_notice(self, ch: Any) -> Tuple[list, str]:
+        """Delete the channel's notice about a replaced episode (something else was posted or replaced since): ``(what to tell about it, why it
+        could not be deleted - empty when it could, or there was none)``."""
+        removed, problem = await clear_notice(self.ctx, ch)
+        if problem:
+            return [f"The earlier notice of this channel could not be deleted: {problem}"], problem
+        return (["The earlier notice of this channel was deleted."] if removed else []), ""
+
+    async def _old_notice_notes(self, ch: Any) -> list:
+        return (await self._old_notice(ch))[0]

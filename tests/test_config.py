@@ -51,6 +51,14 @@ def test_defaults(env):
     assert cfg.database_url.startswith("sqlite")
 
 
+def test_the_notice_of_a_replaced_episode_comes_from_the_environment(env):
+    assert load_config().replaced_notice == ""  # empty: the bot's own wording
+    env.setenv("REPLACED_NOTICE", "Episode {episode} is new\\nGet it again")  # a \n typed in a .env file is a line break
+    assert load_config().replaced_notice == "Episode {episode} is new\nGet it again"
+    env.setenv("REPLACED_NOTICE", "x" * 1500)
+    assert len(load_config().replaced_notice) == 1000
+
+
 @pytest.mark.parametrize(
     "raw,expected",
     [

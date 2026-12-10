@@ -20,7 +20,7 @@ reported to a Telegram chat.
 | Channels | `/addchannel` registers a channel, `/channels` lists them. Tapping a channel's number takes it out of the bot - and the bot asks whether its saved posts in My posts are deleted too (**Yes** / **No**, see **Taking a channel out**) |
 | Auto-suggest | `/new` offers the next batch: after "Download Episodes 01 to 20" it proposes "Download Episodes 21 to 40", then 41 to 60 ... Tap **Use suggestion** and only the button link is asked |
 | `/autopost` | `/autopost 114 20` posts "Episodes 01 to 20", "21 to 40" ... up to 114, each with a download button, then asks for the real link of every button |
-| Automatic publishing | the autorename bot copies a renamed episode into the **Database Channel** and says so in the **communication chat**; this bot answers *received*, waits for the file store's **🔁 Share URL** button on that post (at least 10 seconds), and posts `Episode 05` / *Click the button below to download 👇* with a **Download Episode 05** button that opens the file link, in the channel the autorename bot's message names - then reports *post published successfully* or *publication failed* with the reason. The autorename bot's **🗑 Delete post** button makes this bot delete that post again (channel and My posts). It can also tell the autorename bot whether an episode is **already posted** in the channel of the series (and which post and button hold it) and **replace the link** of that post's button with the link of a new file (items 8 and 9 of **Automatic publishing**). The text and the button name are yours to change with `/autopublish` (see **Automatic publishing**) |
+| Automatic publishing | the autorename bot copies a renamed episode into the **Database Channel** and says so in the **communication chat**; this bot answers *received*, waits for the file store's **🔁 Share URL** button on that post (at least 10 seconds), and posts `Episode 05` / *Click the button below to download 👇* with a **Download Episode 05** button that opens the file link, in the channel the autorename bot's message names - then reports *post published successfully* or *publication failed* with the reason. The autorename bot's **🗑 Delete post** button makes this bot delete that post again (channel and My posts). It can also tell the autorename bot whether an episode is **already posted** in the channel of the series (and which post and button hold it) and **replace the link** of that post's button with the link of a new file (items 8 and 9 of **Automatic publishing**). When the autorename bot's owner wants the subscribers told about a replaced episode, it **finds that episode's post** and replies to it with a notice - one per channel, deleted again when something new is posted or another episode is replaced (item 10). The text and the button name are yours to change with `/autopublish` (see **Automatic publishing**) |
 | `/swap` | swaps `@old` → `@new` inside t.me links (button links, hyperlinks, typed links) in **every post of every channel**, also posts not made by this bot. Preview first, full undo. Works only where Telegram lets the bot edit the post |
 | `/replace` | reply to new media with `/replace <channel post link>` to replace that published post's media and caption (nothing else); the caption keeps its formatting, Telegram's own or typed HTML / Markdown. Where Telegram refuses the bot - a post whose buttons another bot added - the userbot makes the edit (quickly, even for a big file, and the thumbnail stays - see below); My posts is updated |
 | `/handleswap` | swaps a `@username` that is *written* in posts (text, captions, button names) - links are left alone. Preview first, full undo |
@@ -67,6 +67,7 @@ All settings are environment variables (a `.env` file works locally; on a host u
 | `DB_CHANNEL`, `COMMUNICATION_CHAT` | ids of the Database Channel and of the chat the autorename bot and this bot talk in (like `-1001234567890`). Both have to be set to switch **Automatic publishing** on; the names are not case sensitive (`DB_Channel` and `Communication_chat` work as well) |
 | `AUTORENAME_BOT_ID` | the autorename bot's Telegram id - the only account whose messages in that chat are acted on (default `8926792949`) |
 | `SHARE_URL_WAIT_SECONDS` | how long to wait for the 🔁 Share URL button of the new Database Channel post (default 45, never less than 10: the file store needs a few seconds to add it) |
+| `REPLACED_NOTICE` | the text of the notice that tells the subscribers an episode was replaced (see **Automatic publishing**): Telegram HTML, `{episode}` becomes the episode number, `\n` is a line break, up to 1000 characters. Empty = *Episode {episode} has been replaced with the English dub. If you downloaded it before, please download it again.* |
 | `DELETE_SERVICE_MESSAGES` | `true` (default) = the bot deletes the notices Telegram adds to the channels. `false` = leave them |
 | `IMPORT_OLD_POSTS` | `true` (default) = the posts that were in a channel before the bot was added are read into My posts too (see **Sync**). `false` = follow only what happens from now on |
 | `SYNC_INTERVAL_MINUTES` | minutes between two full checks of every channel against My posts (default 60). `0` = no automatic checks and no live tracking of edits / deletes / new posts; `/sync` still works. Every check wakes a serverless database such as Neon for a few minutes, so a longer value (e.g. `180`) lets it sleep more |
@@ -230,6 +231,37 @@ Switched on by `DB_CHANNEL` **and** `COMMUNICATION_CHAT` (see **Settings**); the
    no longer shows that episode, the button is not clearly the episode's, Telegram refused, ... Nothing is changed in those cases.
    Replacements wait for their turn like publications (one at a time).
 
+10. **Telling the subscribers.** After a replacement - the link above, or a file the userbot swapped in the Database Channel, which this bot
+    never sees - the autorename bot asks its owner *Notify the channel's subscribers?* and, on **Yes**, writes
+
+    ```
+    Announce the replaced episode
+    Channel: -1001234567890
+    Title: Black Clover
+    Season: 2
+    Episode: 08
+    Notify: yes
+    File: Black Clover - S2 E08.mkv
+    Ref: 4be91a
+    ```
+
+    This bot answers **📥 Message received**, **finds the post of that episode itself** - the same live look at the channel as in item 8,
+    with the same rules for title and season (`Season:` line, else the season in `Title:`, else 1) - and posts the notice as a **reply to that
+    post**, so the subscribers are notified. It replies **📣 Notice sent successfully** (`Channel`, `Post` and `Message` of the episode post, `Notice`,
+    `Episode`, `ℹ️` notes), or **❌ Notice failed: &lt;reason&gt;**: no post has that episode, the channel is not connected, Telegram refused the
+    notice, no usable `Notify:` / `Episode:` / `Season:` line. A message that cannot be used changes nothing.
+
+    The words are `REPLACED_NOTICE` (see **Settings**); the default is *🔄 **Episode 08 has been replaced** with the English dub. If you downloaded it
+    before, please download it again.* The notice is **no post of yours**: it is kept out of My posts and out of the sync.
+
+    **A channel has one notice at a time.** The earlier one is deleted (the userbot deletes it when it is older than 48 hours and Telegram refuses the bot) when
+    - this bot posts something new in the channel: an episode it publishes automatically (item 4), a post you publish by hand, an `/autopost` series;
+    - the link of another episode is replaced (item 9; when the post already had that link, nothing was replaced and the notice stays);
+    - another `Announce the replaced episode` arrives - also when the new notice then fails, and also with `Notify: no`.
+
+    `Notify: no` is what the autorename bot writes when its owner declines after a file swap: nothing is posted, the channel's earlier notice goes, and the
+    answer is **🧹 Notice cleared** - or **❌ Notice failed** when the old notice could not be deleted. A broadcast and this bot's own `/replace` leave the notice alone.
+
 **`/autopublish`** (owner) shows the two templates and changes them: **✏️ Message text** (send the new text: Telegram formatting is kept,
 or type HTML / Markdown - `/formatting`), **✏️ Button name**, **👁 Preview** (a post for episode 05), **↩️ Default text** / **↩️ Default button**.
 Words in braces that are not variables are refused, so a typo does not end up in a channel.
@@ -242,7 +274,7 @@ Words in braces that are not variables are refused, so a typo does not end up in
   (if it still sees nothing, remove it from the chat and add it again). The answers of this bot are replies to the autorename bot's message,
   which is the case that always reaches it.
 - This bot and the autorename bot must be admins of the Database Channel (this one only reads it). The userbot is optional there.
-- Only messages of `AUTORENAME_BOT_ID` in `COMMUNICATION_CHAT` are acted on, each once; one post is made, deleted or relinked at a time (a check only reads, so it does not wait).
+- Only messages of `AUTORENAME_BOT_ID` in `COMMUNICATION_CHAT` are acted on, each once; one post is made, deleted, relinked or announced at a time (a check only reads, so it does not wait).
 - **Not tested against real Telegram** - the tests use a simulated channel and chat (see **Tests**). Whether Telegram shows this bot the
   keyboards another bot adds to a channel post, and delivers the autorename bot's messages as described above, is exactly what the
   userbot fallback and the set-up above are for; the first run on a test channel will tell.
@@ -797,6 +829,6 @@ bot-first, userbot-second edit of `/replace` and My posts. `tests/test_dbpublish
 the wait for the Share URL button (a fake clock: never less than 10 seconds), the userbot looking, the channel taken from the message, the
 templates (formatting, emoji offsets) and `/autopublish`; `tests/test_dblink.py` the link-only request; `tests/test_dbdelete.py` the deletion of such a post: the message, the bot and
 the userbot deleting, what is left alone (posts not published automatically, the Database Channel) and every reason it reports.
-`tests/test_episodes.py` covers the titles and seasons of banners, the episodes of posts and buttons, and the live scan of a channel (banner owns the posts below it, the right season only, loose titles, ambiguity, the limits, a channel that is longer than a window, Telegram failing); `tests/test_dbcheck.py` the *already uploaded?* message and its answers, `tests/test_dbreplace.py` the link replacement (only one button, My posts, every reason it reports, the lock).
+`tests/test_episodes.py` covers the titles and seasons of banners, the episodes of posts and buttons, and the live scan of a channel (banner owns the posts below it, the right season only, loose titles, ambiguity, the limits, a channel that is longer than a window, Telegram failing); `tests/test_dbcheck.py` the *already uploaded?* message and its answers, `tests/test_dbreplace.py` the link replacement (only one button, My posts, every reason it reports, the lock); `tests/test_dbannounce.py` the notice under a replaced episode (the message, the reply to the post found, `REPLACED_NOTICE`, one notice per channel and every action that deletes it, the sync leaving it alone, the userbot fallback, every refusal changing nothing).
 `tests/test_sync_stuck.py` covers Telegram failing while the sync reads a channel: the repeated read, finding the one post that
 breaks a request, nothing being taken for deleted on half a look, the quiet report and the message to the owners.
