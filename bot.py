@@ -31,6 +31,7 @@ from app.handlers import (
     sync,
 )
 from app.health import start_health_server
+from app.login import log_in
 from app.syncer import Syncer
 from app.userbot import Userbot
 
@@ -126,7 +127,7 @@ async def main() -> None:
         ctx.expirer = Expirer(ctx)
         ctx.syncer = Syncer(ctx)
         register_all(ctx)
-        await client.start(bot_token=cfg.bot_token)
+        await log_in(client, cfg.bot_token)  # (a login Telegram does not answer or throttles is retried, and the log says why)
         me = await client.get_me()
         log.info("Logged in as @%s (owners: %s)", me.username, ", ".join(map(str, sorted(cfg.owners))))
         await set_commands(client)

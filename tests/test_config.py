@@ -249,7 +249,7 @@ def test_dockerfile_is_exactly_the_one_that_was_asked_for():
 
 def test_github_workflow_syncs_to_the_space_without_a_hard_coded_token():
     text = (ROOT / ".github" / "workflows" / "hf-sync.yml").read_text()
-    assert "huggingface.co/spaces/Mega-Evolutions/ButtonBot" in text
+    assert re.search(r"huggingface\.co/spaces/[\w.-]+/[\w.-]+ hf_space", text)  # (whose Space it is, is the owner's own business)
     assert "${{ secrets.HF_TOKEN }}" in text and "branches: [main]" in text and "workflow_dispatch" in text
     assert "--exclude='README.md'" in text and "--exclude='.github'" in text  # the Space keeps its own README
     assert not re.search(r"hf_[A-Za-z0-9]{20,}", text)  # no real token pasted in

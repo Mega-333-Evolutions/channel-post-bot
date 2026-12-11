@@ -83,7 +83,7 @@ All settings are environment variables (a `.env` file works locally; on a host u
 
 The `Dockerfile` is the one you supplied: it installs the requirements, starts `python -m http.server 7860` in the
 background (so the Space has something listening on its port) and runs `python bot.py`.
-`.github/workflows/hf-sync.yml` (also yours) copies the repository into the Space `Mega-Evolutions/ButtonBot`
+`.github/workflows/hf-sync.yml` (also yours) copies the repository into the Space `kailashhh/Channel-Post-Bot`
 on every push to `main`, leaving the Space's own `README.md` alone.
 
 - Put **all** settings into the Space's *Settings → Variables and secrets* as secrets. The GitHub repository
@@ -93,6 +93,11 @@ on every push to `main`, leaving the Space's own `README.md` alone.
   `.dockerignore` keep them out), and the bot keeps its login in the temporary folder, not in `/app`.
   Do not set `PORT=7860` as well; the bot would have nothing to add and just logs that the port is taken.
 - The temporary folder is wiped on every restart. That costs nothing: a bot logs in again with its token.
+- **`Logged in as @<bot>` in the log is the line that says the bot is up.** Before it the log says `logging in to Telegram (attempt N)`. A login that
+  Telegram does not answer within a minute is cut off and tried again (*Telegram did not answer within 60 seconds*), a connection that fails is retried
+  after a growing pause, and a login Telegram throttles because the bot logged in too often is waited out once (*Telegram asks the bot to wait N seconds*)
+  instead of ending the bot, which would only start it, and log in, again. A wrong `BOT_TOKEN` or `API_ID` ends the bot with that error. If the log
+  stops after `logging in to Telegram` and neither a warning nor `Logged in as` follows, Telegram is not reachable from the Space.
 - Free Spaces can sleep when nobody visits them. A sleeping Space does not run the bot: nothing is checked, no timed
   broadcast is deleted and no notice is removed while it sleeps. What is overdue is done after it wakes up.
 
@@ -821,7 +826,7 @@ posts, so cancelled drafts don't skip numbers and editing or deleting the last p
 `pip install -r requirements-dev.txt && pytest` (SQLite). For PostgreSQL:
 `TEST_DATABASE_URL=postgresql+asyncpg://user:pass@localhost/db pytest`.
 
-`tests/test_richtext.py` covers the HTML / Markdown reader (including random and hostile input), `tests/test_markup_flows.py`
+`tests/test_login.py` covers the login (a login nobody answers, a flood wait, a failing connection, a refused token) and `tests/test_startup.py` the start-up order; `tests/test_richtext.py` covers the HTML / Markdown reader (including random and hostile input), `tests/test_markup_flows.py`
 the flows that use it, `tests/test_rich.py` and `tests/test_rich_flows.py` the rich messages (what is recognised, what is sent,
 receiving, editing, broadcast, the userbot, /swap, the sync and /repost), `tests/test_rich_refused.py` the blocks Telegram
 refuses (the conversion, finding them, ✂️ Leave those out), `tests/test_userbot_edit.py` the userbot's editor and `tests/test_replace_userbot.py` the

@@ -1,14 +1,16 @@
 """bot.main(): start-up order, the command menu, the error log chat, the optional userbot, and what happens on a crash."""
 import asyncio
+import functools
 import logging
 from types import SimpleNamespace
 
 import pytest
-from telethon import functions, types
+from telethon import errors, functions, types
 
 import bot
 from app.config import Config
 from app.errorlog import TelegramLogHandler
+from app.login import log_in
 
 from .harness import FakeTG
 
@@ -19,9 +21,10 @@ TOKEN = "123456:ABCdefGHIjklMNOpqrSTUvwxYZ"
 class StartupTG(FakeTG):
     """The bot's connection with the few extra methods main() uses."""
 
-    def __init__(self, *, start_error=None, log_chat_known=True):
+    def __init__(self, *, start_error=None, start_errors=(), log_chat_known=True):
         super().__init__()
         self.start_error = start_error
+        self.start_errors = list(start_errors)  # one for each start() call, first come first raised
         self.connected = True
         self.authorized = True
         self.calls = []
@@ -31,6 +34,8 @@ class StartupTG(FakeTG):
 
     async def start(self, bot_token=None):
         self.calls.append(("start", bot_token))
+        if self.start_errors:
+            raise self.start_errors.pop(0)
         if self.start_error:
             raise self.start_error
 
@@ -105,6 +110,33 @@ def test_normal_start_up(tmp_path, run_main):
     assert "testedit" not in names and "selftest" not in names
     assert tg.handlers  # every module registered its handlers
     assert tg.sent == []  # nothing needed reporting
+
+
+def test_a_throttled_login_is_waited_out_and_the_bot_still_starts(tmp_path, run_main, monkeypatch, caplog):
+    tg = StartupTG(start_errors=[errors.FloodWaitError(request=None, capture=1)])
+    slept = []
+
+    async def quick(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(bot, "log_in", functools.partial(log_in, sleep=quick))  # (the real one waits for real)
+    with caplog.at_level(logging.INFO):
+        run_main(make_cfg(tmp_path), tg)
+    assert tg.calls == [("start", TOKEN), ("start", TOKEN), ("run", None)] and slept == [2]
+    assert any("before it logs in again" in r.getMessage() for r in caplog.records)
+
+
+def test_a_login_that_is_never_answered_is_tried_again_and_the_bot_still_starts(tmp_path, run_main, monkeypatch, caplog):
+    tg = StartupTG(start_errors=[ConnectionError("down")])
+
+    async def quick(seconds):
+        pass
+
+    monkeypatch.setattr(bot, "log_in", functools.partial(log_in, sleep=quick))
+    with caplog.at_level(logging.INFO):
+        run_main(make_cfg(tmp_path), tg)
+    assert [c for c in tg.calls if c[0] == "start"] == [("start", TOKEN)] * 2 and ("run", None) in tg.calls
+    assert any("the connection failed (ConnectionError: down)" in r.getMessage() for r in caplog.records)
 
 
 def test_a_log_chat_the_bot_is_not_in_does_not_stop_it(tmp_path, run_main, caplog):
