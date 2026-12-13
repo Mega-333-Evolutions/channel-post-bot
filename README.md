@@ -67,7 +67,7 @@ All settings are environment variables (a `.env` file works locally; on a host u
 | `DB_CHANNEL`, `COMMUNICATION_CHAT` | ids of the Database Channel and of the chat the autorename bot and this bot talk in (like `-1001234567890`). Both have to be set to switch **Automatic publishing** on; the names are not case sensitive (`DB_Channel` and `Communication_chat` work as well) |
 | `AUTORENAME_BOT_ID` | the autorename bot's Telegram id - the only account whose messages in that chat are acted on (default `8926792949`) |
 | `SHARE_URL_WAIT_SECONDS` | how long to wait for the 🔁 Share URL button of the new Database Channel post (default 45, never less than 10: the file store needs a few seconds to add it) |
-| `REPLACED_NOTICE` | the text of the notice that tells the subscribers an episode was replaced (see **Automatic publishing**): Telegram HTML, `{episode}` becomes the episode number, `\n` is a line break, up to 1000 characters. Empty = *Episode {episode} has been replaced with the English dub. If you downloaded it before, please download it again.* |
+| `REPLACED_NOTICE` | the text of the notice that tells the subscribers an episode was replaced (see **Automatic publishing**): Telegram HTML, `{episode}` becomes the episode number, `\n` is a line break, up to 1000 characters. Empty = *Episode {episode} has been replaced with the English dub.* |
 | `DELETE_SERVICE_MESSAGES` | `true` (default) = the bot deletes the notices Telegram adds to the channels. `false` = leave them |
 | `IMPORT_OLD_POSTS` | `true` (default) = the posts that were in a channel before the bot was added are read into My posts too (see **Sync**). `false` = follow only what happens from now on |
 | `SYNC_INTERVAL_MINUTES` | minutes between two full checks of every channel against My posts (default 60). `0` = no automatic checks and no live tracking of edits / deletes / new posts; `/sync` still works. Every check wakes a serverless database such as Neon for a few minutes, so a longer value (e.g. `180`) lets it sleep more |
@@ -256,8 +256,7 @@ Switched on by `DB_CHANNEL` **and** `COMMUNICATION_CHAT` (see **Settings**); the
     `Episode`, `ℹ️` notes), or **❌ Notice failed: &lt;reason&gt;**: no post has that episode, the channel is not connected, Telegram refused the
     notice, no usable `Notify:` / `Episode:` / `Season:` line. A message that cannot be used changes nothing.
 
-    The words are `REPLACED_NOTICE` (see **Settings**); the default is *🔄 **Episode 08 has been replaced** with the English dub. If you downloaded it
-    before, please download it again.* The notice is **no post of yours**: it is kept out of My posts and out of the sync.
+    The words are `REPLACED_NOTICE` (see **Settings**); the default is *🔄 **Episode 08 has been replaced** with the English dub.* The notice is **no post of yours**: it is kept out of My posts and out of the sync.
 
     **A channel has one notice at a time.** The earlier one is deleted (the userbot deletes it when it is older than 48 hours and Telegram refuses the bot) when
     - this bot posts something new in the channel: an episode it publishes automatically (item 4), a post you publish by hand, an `/autopost` series;

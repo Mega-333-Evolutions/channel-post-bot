@@ -22,7 +22,7 @@ from .userbot import delete_problem_text
 
 log = logging.getLogger(__name__)
 
-DEFAULT_NOTICE = "🔄 <b>Episode {episode} has been replaced</b> with the English dub.\nIf you downloaded it before, please download it again."
+DEFAULT_NOTICE = "🔄 <b>Episode {episode} has been replaced</b> with the English dub."
 NOTICE_MAX = 1000  # characters of REPLACED_NOTICE (Telegram HTML)
 
 

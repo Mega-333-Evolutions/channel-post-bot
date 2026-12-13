@@ -29,7 +29,7 @@ from .test_sync import OLD, foreign
 
 NAME = "Black Clover - S02E04.mkv"
 KEY = setting_key(SimpleNamespace(id=BLACK))
-DEFAULT = "🔄 <b>Episode 04 has been replaced</b> with the English dub.\nIf you downloaded it before, please download it again."
+DEFAULT = "🔄 <b>Episode 04 has been replaced</b> with the English dub."
 GONE = "The earlier notice of this channel was deleted."
 OLD_GONE = "ℹ️ " + GONE  # (as a note of a result)
 _event_ids = itertools.count(1000)
