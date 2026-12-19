@@ -29,6 +29,8 @@ Two more questions, asked before an episode is uploaded again (episodes.py expla
     Check if the episode is already uploaded    Channel / Title / Season / Episode / File / Ref lines
         -> "Message received" at once, then "Episode check finished" (Found: yes - and where the post is - or Found: no)
            or "Check failed: <why>". It only reads, so it does not wait for the lock a publication holds.
+           An episode that is only in a post of a range of episodes is Found: yes with a "Range: 361 to 380" line (and the
+           range's button, when there is a clear one): such a post is never changed by "Replace the link".
     Replace the link of the published post      Channel / Message / Episode / Post / File / Ref lines (the post of the series
         channel to change, and the new file's post in the Database Channel) -> the link of that post's episode button becomes
         the Share URL link of the new file; "Post updated successfully" or "Replacement failed: <why>". Nothing is published.
@@ -357,8 +359,11 @@ def checked_text(c: Checked, notice: Optional[CheckNotice] = None) -> str:
             f"Episode: {c.episode}",
             f"Message: {post.id}",
             f"Post: {post_link(c.channel, post.id)}",
-            f"Button: {' '.join(button[2].split())} → {button[3]}",
         ]
+        if c.found.span is not None:  # the post holds a range of episodes: its link is the link of the range, so it is not replaced
+            lines.append(f"Range: {c.found.span[0]} to {c.found.span[1]}")
+        if button is not None:
+            lines.append(f"Button: {' '.join(button[2].split())} → {button[3]}")
     else:
         lines.append(f"Episode: {c.episode}")
     note = " ".join(" ".join(c.notes).split())

@@ -195,7 +195,8 @@ Switched on by `DB_CHANNEL` **and** `COMMUNICATION_CHAT` (see **Settings**); the
 
    This bot answers **📥 Message received** and then reads the channel **live** - from its newest post downwards, it needs no list
    of posts - and replies **🔎 Episode check finished** with `Found: yes` or `Found: no`. A hit shows the `Banner`, the `Message` and
-   `Post` link of the episode post and its `Button: <name> → <link>`; a miss may carry a one-line `Note:` (why it could not tell).
+   `Post` link of the episode post and its `Button: <name> → <link>` (an episode that is only in a post of a range of episodes also has a
+   `Range: 361 to 380` line, see below); a miss may carry a one-line `Note:` (why it could not tell).
    Anything that stops the check (the channel is not connected, Telegram refuses to let the bot read it, ...) is **❌ Check failed:
    &lt;reason&gt;**. The check only reads: it changes nothing and does not wait for a publication in progress.
 
@@ -213,6 +214,14 @@ Switched on by `DB_CHANNEL` **and** `COMMUNICATION_CHAT` (see **Settings**); the
      of its buttons. Every post is taken as one single episode. If several posts of the season name it, the newest one that can be
      changed is used (and the note says so). A post whose only link button names another episode, or whose several buttons do not
      say which is the episode, is *found but not replaceable*: the note says why.
+   - **Posts of a range of episodes.** `/autopost` and many channels post one message for every 20 episodes: `Episodes 361 to 380` with
+     the button `Download Episodes 361 to 380`. A range is `Episodes 01 to 20` (also `till`, `until`, `-`, `–`, `—`, `~`; `Eps`, `Ep.`), in the text
+     or in the name of a link button; a dash after a singular word (`Episode 5 - 10`) is no range, and a range runs upwards. The check
+     uses such a post **only when no post of the episode itself can be used**: then `Found: yes` has a `Range: 361 to 380` line (the
+     narrowest range of the post that holds the episode) and the `Button:` of that range (no `Button:` line when none is clearly it). The
+     link of such a post is the link of the whole range, so **`Replace the link` never changes it** (the autorename bot does not offer
+     it); the notice of a replaced episode is still posted as a reply to it. When several posts of the season hold the episode, the
+     newest one is used (and the note says so).
    - The scan reads 100 posts per request and stops at the banner of that series and season, after 6000 posts or after 80 seconds,
      whichever comes first; when it found nothing and was cut short, the note says how many posts it looked at.
 
@@ -435,6 +444,11 @@ Options: `--channel @name` · `--last N` (newest N post ids) · `--posts` (also 
 by default) · `--no-typed` (leave links typed in the text alone). Only the username changes:
 `https://t.me/old?start=XYZ` → `https://t.me/new?start=XYZ`. Other bots' buttons (reactions) are kept as they are.
 Every edited post is saved in the database ("adopted"), so it shows up in `/posts`.
+
+When posts **fail**, the result says which: under *failed* every channel is named with its posts as links that open
+them (`Movie Channel: #27, #28 (MessageIdInvalidError)`) and Telegram's reason, so you can open each one and fix it by
+hand. A channel that stopped with an error is named too. The first 30 posts are listed, the rest are counted
+(`… and 12 more`).
 
 `/handleswap @bro @sis` is the other half: it changes the username when it is **written** in a post - in the text or caption
 and in button names - and leaves every link, hyperlink and button link as it is. Same preview, same options
@@ -833,6 +847,7 @@ bot-first, userbot-second edit of `/replace` and My posts. `tests/test_dbpublish
 the wait for the Share URL button (a fake clock: never less than 10 seconds), the userbot looking, the channel taken from the message, the
 templates (formatting, emoji offsets) and `/autopublish`; `tests/test_dblink.py` the link-only request; `tests/test_dbdelete.py` the deletion of such a post: the message, the bot and
 the userbot deleting, what is left alone (posts not published automatically, the Database Channel) and every reason it reports.
-`tests/test_episodes.py` covers the titles and seasons of banners, the episodes of posts and buttons, and the live scan of a channel (banner owns the posts below it, the right season only, loose titles, ambiguity, the limits, a channel that is longer than a window, Telegram failing); `tests/test_dbcheck.py` the *already uploaded?* message and its answers, `tests/test_dbreplace.py` the link replacement (only one button, My posts, every reason it reports, the lock); `tests/test_dbannounce.py` the notice under a replaced episode (the message, the reply to the post found, `REPLACED_NOTICE`, one notice per channel and every action that deletes it, the sync leaving it alone, the userbot fallback, every refusal changing nothing).
+`tests/test_episodes.py` covers the titles and seasons of banners, the episodes of posts and buttons, and the live scan of a channel (banner owns the posts below it, the right season only, loose titles, ambiguity, the limits, a channel that is longer than a window, Telegram failing); `tests/test_episode_ranges.py` the posts of a range of episodes (what counts as a range, the range and the button that hold an episode, a post of the episode itself winning, the `Range:` line, the link of such a post never replaced, the notice replying to it); `tests/test_dbcheck.py` the *already uploaded?* message and its answers, `tests/test_dbreplace.py` the link replacement (only one button, My posts, every reason it reports, the lock); `tests/test_dbannounce.py` the notice under a replaced episode (the message, the reply to the post found, `REPLACED_NOTICE`, one notice per channel and every action that deletes it, the sync leaving it alone, the userbot fallback, every refusal changing nothing).
 `tests/test_sync_stuck.py` covers Telegram failing while the sync reads a channel: the repeated read, finding the one post that
 breaks a request, nothing being taken for deleted on half a look, the quiet report and the message to the owners.
+`tests/test_swap_failed.py` covers the result of `/swap` and `/handleswap` naming every post that failed (the channel, the link - public and private channels -, the reason, grouping, the limit of 30, a channel that stopped, escaping).

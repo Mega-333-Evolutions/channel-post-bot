@@ -29,7 +29,7 @@ from ..replace_engine import ApplyResult, ChannelScan, ScanOptions, apply_channe
 from ..richmsg import is_rich
 from ..richtext import message_text
 from ..sync_engine import SyncOptions, sync_ids
-from ..tgutil import classify_media, esc, explain_rpc, get_rights, pack_file_id
+from ..tgutil import classify_media, esc, explain_rpc, get_rights, pack_file_id, post_link, short
 from ..channelref import parse_channel_ref
 from .panel import check_lengths, markup_note
 
@@ -50,6 +50,32 @@ USAGE_HANDLES = (
     "Options: <code>--channel @name</code> (only that channel), <code>--last 200</code> (only the newest 200 post ids)."
 )
 HANDLE_PREFIX = "hs"  # ids of /handleswap runs start with this, so /undo can word its question right
+SHOWN_FAILED = 30  # failed posts the result names one by one (each a link); more are only counted
+
+
+def failed_lines(failed: list, shown: int = SHOWN_FAILED) -> list:
+    """Lines (HTML) that say WHICH posts failed: the channel, a link that opens each post, and Telegram's reason.
+
+    `failed` holds (channel, message id, error name) in the order they happened; message id 0 = the whole channel stopped."""
+    groups: dict = {}
+    for ch, mid, name in failed:
+        groups.setdefault((ch.id, name), (ch, []))[1].append(mid)
+    lines: list = []
+    room, hidden = shown, 0
+    for (_, name), (ch, ids) in groups.items():
+        title = f"<b>{esc(short(ch.title, 60))}</b>"
+        if 0 in ids:
+            lines.append(f"  – {title}: stopped by an error ({esc(name)})")
+        posts = [m for m in ids if m]
+        take = posts[:room]
+        room -= len(take)
+        hidden += len(posts) - len(take)
+        if take:
+            links = ", ".join(f'<a href="{post_link(ch, m)}">#{m}</a>' for m in take)
+            lines.append(f"  – {title}: {links} ({esc(name)})")
+    if hidden:
+        lines.append(f"  … and {hidden} more")
+    return lines
 
 
 @dataclass
@@ -398,6 +424,7 @@ def register(ctx: Ctx) -> None:
         o = job.opts
         batch_id = (HANDLE_PREFIX if o.mode == "handles" else "") + secrets.token_hex(6)
         totals = ApplyResult()
+        failures: list = []  # (channel, message id, error name) of every post that failed: the result names them
         stopped: list = []
         async with lock:
             await db.create_batch(batch_id, o.old, o.new, event.sender_id)
@@ -416,14 +443,14 @@ def register(ctx: Ctx) -> None:
                     )
                 except Exception as e:
                     log.exception("apply failed in %s", s.channel.id)
-                    totals.failed.append((0, f"{s.channel.title}: {type(e).__name__}"))
+                    failures.append((s.channel, 0, type(e).__name__))
                     continue
                 done_before += res.edited
                 totals.edited += res.edited
                 totals.unchanged += res.unchanged
                 totals.missing += res.missing
                 totals.no_perm += res.no_perm
-                totals.failed += res.failed
+                failures += [(s.channel, m, n) for m, n in res.failed]
                 if res.aborted:
                     stopped.append((s.channel.title, res.aborted))
         ctx.pending.pop(token, None)
@@ -435,10 +462,10 @@ def register(ctx: Ctx) -> None:
             lines.append(f"• deleted meanwhile: {totals.missing}")
         if totals.no_perm:
             lines.append(f"• skipped (no permission): {totals.no_perm}")
-        if totals.failed:
-            sample = ", ".join(f"#{m} {esc(n)}" for m, n in totals.failed[:8])
-            lines.append(f"• <b>failed: {len(totals.failed)}</b> ({sample}{'…' if len(totals.failed) > 8 else ''})")
-            names = {n for _, n in totals.failed}
+        if failures:
+            lines.append(f"• <b>failed: {len(failures)}</b>")
+            lines += failed_lines(failures)
+            names = {n for _, _, n in failures}
             if names & {"MessageAuthorRequiredError", "InlineBotRequiredError", "ChatAdminRequiredError", "MessageIdInvalidError"}:
                 lines.append(
                     "  Telegram doesn't let this bot edit those posts."

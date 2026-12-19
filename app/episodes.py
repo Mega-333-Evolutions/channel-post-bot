@@ -10,6 +10,10 @@ the section of the right banner - season 2 episode 22 is never taken from the se
 
 The title of the banner is matched loosely (the format says "Naruto", the banner "Naruto Shippuden Season 2"), but a season
 alone never matches: the title has to fit too.  Nothing else in a post is read for the season.
+
+Some channels post a whole range of episodes in one post ("Episodes 361 to 380 - Click the button below to download", with
+buttons such as "Download Episodes 361 to 380").  Such a post holds the episode too, but its link is the link of the range, which
+is never replaced: it is found only when no post of the episode itself is (``Found.span`` is the range it holds).
 """
 from __future__ import annotations
 
@@ -115,6 +119,26 @@ def episodes_in(text: Optional[str]) -> frozenset:
     return frozenset(int(m.group(1)) for m in _EPISODE.finditer(text or ""))
 
 
+_RANGE = re.compile(
+    r"(?i)\b(?P<label>episodes?|eps?)\.?[ \t]*[:#]?[ \t]*0*(?P<a>\d{1,4})[ \t]*(?P<sep>to|till|until|[-–—~])[ \t]*"
+    r"(?:(?:episodes?|eps?|e)\.?[ \t]*[:#]?[ \t]*)?0*(?P<b>\d{1,4})\b"
+)
+_DASHES = "-–—~"
+
+
+def ranges_in(text: Optional[str]) -> tuple:
+    """The ranges of episodes a text names, as (first, last): "Episodes 01 to 20", "Eps 21-40", "Ep. 05 till 10", "Episodes 5 – 10".
+    A range runs upwards ("Episodes 20 to 1" is none); a dash after a singular word ("Episode 5 - 10") is no range."""
+    found: list = []
+    for m in _RANGE.finditer(text or ""):
+        first, last = int(m.group("a")), int(m.group("b"))
+        if first > last or (m.group("sep") in _DASHES and m.group("label").casefold() in ("episode", "ep")):
+            continue
+        if (first, last) not in found:
+            found.append((first, last))
+    return tuple(found)
+
+
 @dataclass(frozen=True)
 class PostInfo:
     """What the check needs of a post of the channel."""
@@ -122,6 +146,7 @@ class PostInfo:
     id: int
     episodes: frozenset  # the episodes its text or the name of one of its link buttons names
     buttons: tuple  # its link buttons: (row, column, name, url, episodes the name names)
+    ranges: tuple = ()  # the ranges of episodes its text or the name of one of its link buttons names: (first, last), see ranges_in
 
 
 def read_post(m) -> PostInfo:
@@ -135,9 +160,11 @@ def read_post(m) -> PostInfo:
                     label = getattr(b, "text", "") or ""
                     buttons.append((r, c, label, url, episodes_in(label)))
     named = set(episodes_in(getattr(m, "message", "")))
+    ranges = list(ranges_in(getattr(m, "message", "")))
     for b in buttons:
         named |= b[4]
-    return PostInfo(m.id, frozenset(named), tuple(buttons))
+        ranges += [r for r in ranges_in(b[2]) if r not in ranges]
+    return PostInfo(m.id, frozenset(named), tuple(buttons), tuple(ranges))
 
 
 def pick_button(post: PostInfo, episode: int) -> Optional[tuple]:
@@ -148,6 +175,23 @@ def pick_button(post: PostInfo, episode: int) -> Optional[tuple]:
     if len(named) == 1:
         return named[0]
     if not named and len(post.buttons) == 1 and not post.buttons[0][4]:
+        return post.buttons[0]
+    return None
+
+
+def span_of(post: PostInfo, episode: int) -> Optional[tuple]:
+    """The range of episodes (first, last) the post names that holds the episode - the narrowest one when it names several; None."""
+    inside = [r for r in post.ranges if r[0] <= episode <= r[1]]
+    return min(inside, key=lambda r: (r[1] - r[0], r[0])) if inside else None
+
+
+def range_button(post: PostInfo, episode: int) -> Optional[tuple]:
+    """The link button of a post of a range of episodes that is for the episode: the one whose name gives a range with the episode in
+    it (when exactly one does), else the only link button of the post (when its name gives no range); else None."""
+    named = [b for b in post.buttons if any(a <= episode <= z for a, z in ranges_in(b[2]))]
+    if len(named) == 1:
+        return named[0]
+    if len(post.buttons) == 1 and not ranges_in(post.buttons[0][2]):
         return post.buttons[0]
     return None
 
@@ -178,8 +222,9 @@ class Banner:
 class Found:
     banner: Banner
     post: PostInfo
-    button: tuple  # (row, column, name, url, episodes) of the button that holds the link
+    button: Optional[tuple]  # (row, column, name, url, episodes) of the button that holds the link; None when a post of a range has none that is clear
     notes: list = field(default_factory=list)
+    span: Optional[tuple] = None  # (first, last): the post holds a range of episodes with this episode in it (its link is the link of the range)
 
 
 @dataclass
@@ -206,6 +251,11 @@ def decide(banners: list, asked: str, season: int, episode: int) -> Outcome:
     usable = [(p, pick_button(p, episode)) for p in hits]
     usable = [(p, b) for p, b in usable if b is not None]
     if not usable:
+        ranged = [p for p in banner.posts if p.buttons and span_of(p, episode)]  # (newest first, like all the posts)
+        if ranged:  # no post of the episode itself that can be used: it is in a post of a range of episodes
+            post = ranged[0]
+            notes = [f"Episode {ep} is in {len(ranged)} ranged posts of that season; the newest one (message {post.id}) is used."] if len(ranged) > 1 else []
+            return Outcome(found=Found(banner, post, range_button(post, episode), notes, span_of(post, episode)))
         if not hits:
             return Outcome()
         p = hits[0]
