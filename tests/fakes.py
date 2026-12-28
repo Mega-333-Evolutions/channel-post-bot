@@ -180,6 +180,7 @@ class FakeChannelClient:
         self.invites = {}  # hash -> dict(limit, uses, revoked)
         self.primary_invite = None  # the channel's own invite link
         self.require_approval = False
+        self.join_answer_hides_channel = False  # Telegram's answer to a join of the userbot account names no channel
         self.users = {}  # user id -> types.User, for participant lists
         self.cant_delete_at_all = set()  # ids nobody can delete (userbot included)
         self.restriction = None  # text: Telegram restricts the whole channel (a copyright strike)
@@ -766,7 +767,7 @@ class FakeUserClient:
         if isinstance(peer, types.PeerChannel) and self.known_channel:
             return types.InputPeerChannel(peer.channel_id, USER_HASH)
         if isinstance(peer, str) and self.chan.username and peer.lstrip("@").lower() == self.chan.username.lower():
-            return types.InputPeerChannel(1, USER_HASH)
+            return types.InputPeerChannel(self.chan.cid, USER_HASH)
         bot = self.chan._dm.bot_user
         if isinstance(peer, str) and peer.lstrip("@").lower() == bot.username.lower():
             return types.InputPeerUser(bot.id, bot.access_hash)
@@ -924,8 +925,10 @@ class FakeUserClient:
                 raise rpc("InviteRequestSentError")
             inv["uses"] += 1
             self._join()
-            return types.Updates(updates=[], users=[], chats=[chan._channel_obj()], date=NOW, seq=0)
+            return types.Updates(updates=[], users=[], chats=[] if chan.join_answer_hides_channel else [chan._channel_obj()], date=NOW, seq=0)
         if name == "CheckChatInviteRequest":
+            if req.hash not in chan.invites:
+                raise rpc("InviteHashInvalidError")
             if uid in chan.members:
                 return types.ChatInviteAlready(chat=chan._channel_obj())
             return types.ChatInvite(title="Test", photo=types.PhotoEmpty(0), participants_count=1, color=0)
@@ -933,7 +936,7 @@ class FakeUserClient:
             if uid in chan.members:
                 raise rpc("UserAlreadyParticipantError")
             self._join()
-            return types.Updates(updates=[], users=[], chats=[chan._channel_obj()], date=NOW, seq=0)
+            return types.Updates(updates=[], users=[], chats=[] if chan.join_answer_hides_channel else [chan._channel_obj()], date=NOW, seq=0)
         if name == "GetParticipantRequest":
             if uid not in chan.members:
                 raise rpc("UserNotParticipantError")

@@ -288,6 +288,111 @@ def test_userbot_already_in_the_channel_as_a_plain_member():
     run(go())
 
 
+def invite_requests(user):
+    return [type(r).__name__ for r in user.requests if "Invite" in type(r).__name__]
+
+
+async def no_chats():
+    """The userbot's chat list when it shows nothing."""
+    return
+    yield
+
+
+def test_a_join_that_names_the_channel_needs_no_lookup():
+    async def go():
+        bot = channel()
+        ub, made, d = await ready_deleter(bot)
+        await d.delete([1])
+        await d.close()
+        assert invite_requests(made["client"]) == ["ImportChatInviteRequest"] and 1 not in bot.msgs
+
+    run(go())
+
+
+def test_a_join_that_names_no_channel_finds_a_public_channel_by_its_name():
+    async def go():
+        bot = channel(username="testch")
+        bot.join_answer_hides_channel = True  # Telegram says "joined" without saying which channel
+        ub, made, d = await ready_deleter(bot)
+        await d.delete([1, 2])
+        await d.close()
+        user = made["client"]
+        assert "the userbot joined the channel" in d.notes and 777 in bot.members
+        assert user.deleted == [[1, 2]] and 1 not in bot.msgs and 2 not in bot.msgs
+        assert invite_requests(user) == ["ImportChatInviteRequest"]  # the name was enough: nothing else was asked
+
+    run(go())
+
+
+def test_a_join_that_names_no_channel_of_a_private_one_is_found_by_checking_the_link():
+    async def go():
+        bot = channel()
+        bot.join_answer_hides_channel = True
+        ub, made, d = await ready_deleter(bot)
+        made["client"].iter_dialogs = no_chats  # only the link can tell
+        await d.delete([1])
+        await d.close()
+        user = made["client"]
+        assert invite_requests(user) == ["ImportChatInviteRequest", "CheckChatInviteRequest"]
+        assert user.deleted == [[1]] and 1 not in bot.msgs
+
+    run(go())
+
+
+def test_a_join_that_names_no_channel_is_found_in_the_chat_list_when_the_link_will_not_say():
+    async def go():
+        bot = channel()
+        bot.join_answer_hides_channel = True
+        bot.fail["user:CheckChatInviteRequest"] = rpc("InviteHashExpiredError")  # the one-time link is used up
+        ub, made, d = await ready_deleter(bot)
+        await d.delete([1])
+        await d.close()
+        assert made["client"].deleted == [[1]] and 1 not in bot.msgs
+
+    run(go())
+
+
+@pytest.mark.parametrize("how", ["moved_on", "not_found", "not_occupied"])
+def test_a_public_name_that_cannot_be_used_falls_back_to_the_link(how):
+    async def go():
+        bot = channel(username="testch")
+        bot.join_answer_hides_channel = True
+        ub, made, d = await ready_deleter(bot)
+        user = made["client"]
+        real = user.get_input_entity
+
+        async def by_name(peer):
+            if not isinstance(peer, str):
+                return await real(peer)
+            if how == "moved_on":
+                return types.InputPeerChannel(999, 1)  # the name belongs to another channel now: not this one
+            raise ValueError("No user has testch as username") if how == "not_found" else rpc("UsernameNotOccupiedError")
+
+        user.get_input_entity = by_name
+        await d.delete([1])
+        await d.close()
+        assert invite_requests(user) == ["ImportChatInviteRequest", "CheckChatInviteRequest"]
+        assert user.deleted == [[1]] and 1 not in bot.msgs  # (the delete went to the right channel)
+
+    run(go())
+
+
+def test_a_channel_nobody_can_find_after_the_join_is_told_so():
+    async def go():
+        bot = channel()
+        bot.join_answer_hides_channel = True
+        bot.fail["user:CheckChatInviteRequest"] = rpc("InviteHashExpiredError")
+        ub, made, d = await ready_deleter(bot)
+        made["client"].iter_dialogs = no_chats
+        with pytest.raises(UserbotError) as e:
+            await d.delete([1])
+        assert "could not find it in its chat list" in str(e.value)
+        await d.close()
+        assert not ub.lock.locked() and 1 in bot.msgs
+
+    run(go())
+
+
 def test_userbot_that_may_already_delete_is_left_alone():
     async def go():
         bot = channel(rights=dict(FULL, invite=False, add_admins=False))

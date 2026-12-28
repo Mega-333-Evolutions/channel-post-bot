@@ -1,8 +1,12 @@
 """What TELEGRAM does to a channel (a copyright strike ...) is not an admin's edit: My posts stay exactly as saved."""
+import re
+from types import SimpleNamespace
+
 from telethon import types
 
 from app.restrictions import PLACEHOLDER_NOTE, is_placeholder_text, message_restriction, restriction_of
 from app.sync_engine import MASS_NOTE, diff_post, split_mass_text, sync_channel, sync_ids
+from app.syncer import Syncer
 
 from .fakes import markup, url_btn
 from .harness import norm
@@ -388,6 +392,62 @@ def test_the_owners_are_told_about_held_back_posts_too(tmp_path):
         await sy.run_all()
         told = [t for t in dms(app) if "holds back" in t]
         assert len(told) == 1 and "1 post(s)" in told[0]
+        assert 'Post: <a href="https://t.me/animech/3">#3</a>\n' in told[0]  # ... and says which one
         await app.db.close()
 
     run(go())
+
+
+def test_the_notice_names_every_post_held_back_oldest_first(tmp_path):
+    async def go():
+        app = await make_app(tmp_path, posts=three_posts())
+        sy = app.ctx.syncer
+        await sy.run_all()
+        strike(app.tg.msgs[3])
+        strike(app.tg.msgs[1])
+        await sy.run_all()
+        told = [t for t in dms(app) if "holds back" in t]
+        assert len(told) == 1 and "2 post(s)" in told[0]
+        assert 'Posts: <a href="https://t.me/animech/1">#1</a>, <a href="https://t.me/animech/3">#3</a>\n' in told[0]
+        assert "#2" not in told[0]  # the post that is fine is not named
+        await app.db.close()
+
+    run(go())
+
+
+DB_CHANNEL = SimpleNamespace(id=1234567890, title="Database Channel", username=None)
+WHY = "Telegram keeps failing when I ask for them"
+
+
+def test_the_notice_keeps_its_reason_and_its_promise_and_a_link_that_opens_the_post():
+    text = Syncer._held_back_text(DB_CHANNEL, [45], WHY)
+    assert text == (
+        f"🚫 Telegram holds back 1 post(s) of <b>Database Channel</b> ({WHY}).\n"
+        'Post: <a href="https://t.me/c/1234567890/45">#45</a>\n'  # no @username: the link that opens it for the members
+        "Their saved copies in My posts stay exactly as they are."
+    )
+    named = SimpleNamespace(id=5, title="Anime <Channel>", username="animech")
+    text = Syncer._held_back_text(named, [45], None)
+    assert '<a href="https://t.me/animech/45">#45</a>' in text and "t.me/c/" not in text
+    assert "<b>Anime &lt;Channel&gt;</b> (restricted)" in text  # the title is escaped; no reason: "restricted"
+
+
+def test_a_long_list_is_cut_after_the_limit_and_the_rest_is_counted():
+    ids = list(range(100, 125))
+    text = Syncer._held_back_text(DB_CHANNEL, ids[::-1], WHY)  # whatever order they come in
+    assert "holds back 25 post(s)" in text
+    assert re.findall(r">#(\d+)</a>", text) == [str(i) for i in range(100, 110)]  # the ten oldest
+    assert "</a> and 15 more\n" in text
+
+
+def test_ten_posts_are_all_named_and_one_more_makes_it_one_more():
+    text = Syncer._held_back_text(DB_CHANNEL, range(1, 11), WHY)
+    assert text.count("</a>") == 10 and "more" not in text
+    text = Syncer._held_back_text(DB_CHANNEL, range(1, 12), WHY)
+    assert text.count("</a>") == 10 and "</a> and 1 more\n" in text
+
+
+def test_a_post_listed_twice_is_named_and_counted_once_and_they_come_in_order():
+    text = Syncer._held_back_text(DB_CHANNEL, [1000, 5, 70, 3, 70, 5], WHY)
+    assert "holds back 4 post(s)" in text
+    assert re.findall(r">#(\d+)</a>", text) == ["3", "5", "70", "1000"]

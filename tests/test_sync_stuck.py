@@ -10,7 +10,17 @@ from telethon import errors, types
 
 from app import replace_engine, sync_engine, syncer
 from app.replace_engine import TelegramStuck, fetch_messages, is_stuck
-from app.sync_engine import MAX_FAILS, Fails, SyncOptions, SyncReport, _compare_saved, read_ids, sync_channel, sync_ids
+from app.sync_engine import (
+    MAX_FAILS,
+    UNREADABLE_NOTE,
+    Fails,
+    SyncOptions,
+    SyncReport,
+    _compare_saved,
+    read_ids,
+    sync_channel,
+    sync_ids,
+)
 from app.syncer import Syncer
 
 UNSUCCESSFUL = "Request was unsuccessful 6 time(s)"  # what Telethon raises when all its tries failed
@@ -257,6 +267,39 @@ def test_the_owners_are_told_when_telegram_keeps_failing_look_after_look():
         assert len(sender.sent) == 1 and sender.sent[0][0] == 7 and "Channel" in sender.sent[0][1]
         await s._after(CH, stuck_report())
         assert len(sender.sent) == 1  # once a day
+
+    run(go())
+
+
+def test_the_owners_are_told_which_post_telegram_would_not_hand_over(caplog):
+    rep = compare(Db([1, 2, 3, 4]), Flaky(bad=lambda ids: 2 in ids))  # 1, 3, 4 are gone from the channel; 2 can't be read
+    assert rep.restricted == [2] and rep.restricted_why == UNREADABLE_NOTE
+
+    async def go():
+        s, sender = make_syncer()
+        with caplog.at_level(logging.INFO, logger="app.syncer"):
+            await s._after(SimpleNamespace(id=1001, title="Database Channel", username=None), rep)
+        assert len(sender.sent) == 1 and sender.sent[0][0] == 7
+        assert sender.sent[0][1] == (
+            "🚫 Telegram holds back 1 post(s) of <b>Database Channel</b> (Telegram keeps failing when I ask for them).\n"
+            'Post: <a href="https://t.me/c/1001/2">#2</a>\n'
+            "Their saved copies in My posts stay exactly as they are."
+        )
+        assert "held back by Telegram" in caplog.text and "(message 2)" in caplog.text  # the log names it too
+
+    run(go())
+
+
+def test_the_log_counts_the_held_back_posts_once_names_them_and_cuts_a_long_list(caplog):
+    async def go():
+        s, _ = make_syncer()
+        ch = SimpleNamespace(id=1001, title="Channel", username="chan")
+        with caplog.at_level(logging.INFO, logger="app.syncer"):
+            await s._after(ch, SyncReport(channel=ch, restricted=[9, 7, 9], restricted_why="copyright"))
+            assert "2 post(s) held back by Telegram (copyright): left untouched (message 7, 9)" in caplog.text
+            caplog.clear()
+            await s._after(ch, SyncReport(channel=ch, restricted=list(range(12, 0, -1)), restricted_why="copyright"))
+        assert "12 post(s) held back by Telegram (copyright): left untouched (message 1, 2, 3, 4, 5, 6, 7, 8, 9, 10...)" in caplog.text
 
     run(go())
 

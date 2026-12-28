@@ -341,7 +341,8 @@ class _ChannelJob:
             raise UserbotError("The userbot account is in too many channels. Leave a few with that account and try again.")
         except errors.UserBannedInChannelError:
             raise UserbotError("The userbot account is banned in this channel. Unban it first.")
-        return self._peer_from_updates(res)
+        peer = self._peer_from_updates(res)
+        return peer if peer is not None else await self._find_joined(h)
 
     def _peer_from_updates(self, res):
         chats = [c for c in (getattr(res, "chats", None) or []) if isinstance(c, types.Channel)]
@@ -350,7 +351,18 @@ class _ChannelJob:
                 return utils.get_input_peer(c)
         if len(chats) == 1:
             return utils.get_input_peer(chats[0])
-        raise UserbotError("The userbot joined, but Telegram did not tell me which channel it is. Try again.")
+        return None  # joined, but the answer does not say which channel it is
+
+    async def _find_joined(self, h: str):
+        """Telegram's answer to the join did not name the channel: look it up by its public name, else among the userbot's chats."""
+        if self.ch.username:
+            try:
+                peer = await self.ub.client.get_input_entity(self.ch.username)
+            except (errors.RPCError, ValueError):
+                peer = None
+            if isinstance(peer, types.InputPeerChannel) and peer.channel_id == self.ch.id:  # (a name that moved on is not this channel)
+                return peer
+        return await self._peer_when_already_in(h)
 
     async def _peer_when_already_in(self, h: str):
         ub = self.ub.client

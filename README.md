@@ -676,7 +676,8 @@ Rules that keep it safe:
 
 - **What Telegram does is not an edit.** A channel Telegram restricts, a post it holds back, a notice shown in place of a
   post (the copyright notice) and many posts that suddenly show one and the same text are left exactly as saved - see
-  **Copyright strikes**.
+  **Copyright strikes**. The owners get one message per channel and week about posts Telegram holds back: it names them
+  (up to ten, each a link to the post, then "and N more") and says why.
 - A post the bot touched a moment ago, and a message that appeared a moment ago (two minutes for the timed check, ten
   seconds for live changes), are judged at the next look: the bot may still be saving it.
 - If a saved post shows **no buttons** in the channel, the saved buttons are **kept** (Telegram sometimes hides a keyboard);
@@ -758,7 +759,9 @@ What happens when the bot cannot delete or edit something (nothing happens befor
 
 1. The bot makes a one-time invite link (1 hour, 1 use, titled "Cleanup helper"); if it may not, it uses the channel's
    own invite link; for a public channel the userbot joins by its @username.
-2. The userbot joins. A channel that makes new members wait for approval needs you to approve the request once.
+2. The userbot joins. A channel that makes new members wait for approval needs you to approve the request once. If
+   Telegram's answer to the join does not say which channel it joined, the bot looks the channel up by its @username
+   (public channel) or among the userbot's chats.
 3. If the userbot may not do it there and the bot has the *Add new admins* right, the bot makes it an admin with
    only **Delete messages** (to delete) or **Edit messages of others** (to edit); rights it already had are kept.
    Otherwise the message tells you which right to give, or add the userbot yourself.

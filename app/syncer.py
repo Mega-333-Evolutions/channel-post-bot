@@ -18,9 +18,11 @@ from typing import Optional
 from .replace_engine import is_stuck
 from .servicemsg import RIGHTS_ERRORS, action_label, remove
 from .sync_engine import SyncOptions, SyncReport, stuck_error, sync_channel, sync_ids
-from .tgutil import esc, peer_of
+from .tgutil import esc, peer_of, post_link
 
 log = logging.getLogger(__name__)
+
+HELD_LIST = 10  # posts Telegram holds back that the owners' notice names (any more are counted)
 
 
 class Syncer:
@@ -162,8 +164,12 @@ class Syncer:
             text = self._restricted_text(ch, rep.restricted_channel)
             await self.tell_owners(ch, "restricted", text, every=self.tell_restricted_every)
         elif rep.restricted:
-            log.info("channel %s: %s post(s) held back by Telegram (%s): left untouched", ch.id, len(rep.restricted), rep.restricted_why)
-            text = self._held_back_text(ch, len(rep.restricted), rep.restricted_why)
+            held = sorted(set(rep.restricted))
+            log.info(
+                "channel %s: %s post(s) held back by Telegram (%s): left untouched (message %s%s)",
+                ch.id, len(held), rep.restricted_why, ", ".join(map(str, held[:HELD_LIST])), "..." if len(held) > HELD_LIST else "",
+            )
+            text = self._held_back_text(ch, held, rep.restricted_why)
             await self.tell_owners(ch, "held-back", text, every=self.tell_restricted_every)
 
     @staticmethod
@@ -174,9 +180,13 @@ class Syncer:
         )
 
     @staticmethod
-    def _held_back_text(ch, n: int, why: Optional[str]) -> str:
+    def _held_back_text(ch, ids, why: Optional[str]) -> str:
+        ids = sorted(set(ids))
+        links = ", ".join(f'<a href="{post_link(ch, m)}">#{m}</a>' for m in ids[:HELD_LIST])
+        more = f" and {len(ids) - HELD_LIST} more" if len(ids) > HELD_LIST else ""
         return (
-            f"🚫 Telegram holds back {n} post(s) of <b>{esc(ch.title)}</b> ({esc(why or 'restricted')}). "
+            f"🚫 Telegram holds back {len(ids)} post(s) of <b>{esc(ch.title)}</b> ({esc(why or 'restricted')}).\n"
+            f"{'Post' if len(ids) == 1 else 'Posts'}: {links}{more}\n"
             "Their saved copies in My posts stay exactly as they are."
         )
 

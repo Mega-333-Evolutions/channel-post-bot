@@ -26,6 +26,7 @@ from .test_dbpublish import BLACK, BLACKM, DBM, file_post, handle, notice, run
 from .test_dbreplace import replacement
 from .test_episodes import black_clover, make_series
 from .test_sync import OLD, foreign
+from .test_userbot import FULL, make_userbot
 
 NAME = "Black Clover - S02E04.mkv"
 KEY = setting_key(SimpleNamespace(id=BLACK))
@@ -526,6 +527,26 @@ def test_the_userbot_deletes_a_notice_that_is_too_old_for_the_bot(tmp_path):
         ev = await publish_next(app)
         assert OLD_GONE in ev.replies[-1] and mid not in black.msgs
         assert black.delete_requests == [[mid]] and deleter.asked == [[mid]] and deleter.closed == 1
+        assert await app.db.get_setting(KEY) is None
+        await app.db.close()
+
+    run(go())
+
+
+def test_the_userbot_finds_the_channel_when_telegram_does_not_say_which_one_it_joined(tmp_path):
+    """The old notice is too old for the bot; the userbot joins, but Telegram's answer to the join names no channel (a public one)."""
+
+    async def go():
+        app, black, ids = await world(tmp_path)
+        mid, _ = await announce(app, black, ids)
+        black.undeletable.add(mid)
+        black.rights = dict(FULL)  # the bot may make the one-time link and the userbot an admin
+        black.join_answer_hides_channel = True
+        ub, made = make_userbot(black)  # the real userbot code, against the fake account
+        app.ctx.userbot = ub
+        ev = await publish_next(app)
+        assert ev.replies[-1].startswith("✅ Post published successfully") and OLD_GONE in ev.replies[-1] and "could not be deleted" not in ev.replies[-1]
+        assert mid not in black.msgs and made["client"].deleted == [[mid]]
         assert await app.db.get_setting(KEY) is None
         await app.db.close()
 
