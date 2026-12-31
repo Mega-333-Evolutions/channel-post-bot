@@ -20,7 +20,7 @@ reported to a Telegram chat.
 | Channels | `/addchannel` registers a channel, `/channels` lists them. Tapping a channel's number takes it out of the bot - and the bot asks whether its saved posts in My posts are deleted too (**Yes** / **No**, see **Taking a channel out**) |
 | Auto-suggest | `/new` offers the next batch: after "Download Episodes 01 to 20" it proposes "Download Episodes 21 to 40", then 41 to 60 ... Tap **Use suggestion** and only the button link is asked |
 | `/autopost` | `/autopost 114 20` posts "Episodes 01 to 20", "21 to 40" ... up to 114, each with a download button, then asks for the real link of every button |
-| Automatic publishing | the autorename bot copies a renamed episode into the **Database Channel** and says so in the **communication chat**; this bot answers *received*, waits for the file store's **🔁 Share URL** button on that post (at least 10 seconds), and posts `Episode 05` / *Click the button below to download 👇* with a **Download Episode 05** button that opens the file link, in the channel the autorename bot's message names - then reports *post published successfully* or *publication failed* with the reason. The autorename bot's **🗑 Delete post** button makes this bot delete that post again (channel and My posts). It can also tell the autorename bot whether an episode is **already posted** in the channel of the series (and which post and button hold it) and **replace the link** of that post's button with the link of a new file (items 8 and 9 of **Automatic publishing**). When the autorename bot's owner wants the subscribers told about a replaced episode, it **finds that episode's post** and replies to it with a notice - one per channel, deleted again when something new is posted or another episode is replaced (item 10). The text and the button name are yours to change with `/autopublish` (see **Automatic publishing**) |
+| Automatic publishing | the autorename bot copies a renamed episode into the **Database Channel** and says so in the **communication chat**; this bot answers *received*, gets the file link of that post (its **🔁 Share URL** button, else it asks the **File Share Bot**), and posts `Episode 05` / *Click the button below to download 👇* with a **Download Episode 05** button that opens the file link, in the channel the autorename bot's message names - then reports *post published successfully* or *publication failed* with the reason. The autorename bot's **🗑 Delete post** button makes this bot delete that post again (channel and My posts). It also posts a whole series in **batches** (*Episodes 01 to 20*, *21 to 40* ...) that the autorename bot sorted into the Database Channel. It can also tell the autorename bot whether an episode is **already posted** in the channel of the series (and which post and button hold it) and **replace the link** of that post's button with the link of a new file (items 8 and 9 of **Automatic publishing**). When the autorename bot's owner wants the subscribers told about a replaced episode, it **finds that episode's post** and replies to it with a notice - one per channel, deleted again when something new is posted or another episode is replaced (item 10). The text and the button name are yours to change with `/autopublish` (see **Automatic publishing**) |
 | `/swap` | swaps `@old` → `@new` inside t.me links (button links, hyperlinks, typed links) in **every post of every channel**, also posts not made by this bot. Preview first, full undo. Works only where Telegram lets the bot edit the post |
 | `/replace` | reply to new media with `/replace <channel post link>` to replace that published post's media and caption (nothing else); the caption keeps its formatting, Telegram's own or typed HTML / Markdown. Where Telegram refuses the bot - a post whose buttons another bot added - the userbot makes the edit (quickly, even for a big file, and the thumbnail stays - see below); My posts is updated |
 | `/handleswap` | swaps a `@username` that is *written* in posts (text, captions, button names) - links are left alone. Preview first, full undo |
@@ -66,7 +66,8 @@ All settings are environment variables (a `.env` file works locally; on a host u
 | `USERBOT_KEEP_ADMIN` | `true` = the userbot stays an admin after a clean-up or an edit (default: the right is taken away again) |
 | `DB_CHANNEL`, `COMMUNICATION_CHAT` | ids of the Database Channel and of the chat the autorename bot and this bot talk in (like `-1001234567890`). Both have to be set to switch **Automatic publishing** on; the names are not case sensitive (`DB_Channel` and `Communication_chat` work as well) |
 | `AUTORENAME_BOT_ID` | the autorename bot's Telegram id - the only account whose messages in that chat are acted on (default `8926792949`) |
-| `SHARE_URL_WAIT_SECONDS` | how long to wait for the 🔁 Share URL button of the new Database Channel post (default 45, never less than 10: the file store needs a few seconds to add it) |
+| `FILE_SHARE_BOT_ID` | the File Share Bot's Telegram id (the number before the `:` in its bot token). It is asked for the link of a Database Channel post; set this so only its answers are believed (empty = any answer to our question in the chat) |
+| `SHARE_URL_WAIT_SECONDS` | how long to wait for the 🔁 Share URL button of the new Database Channel post when the File Share Bot does not answer (default 45, never less than 10) |
 | `REPLACED_NOTICE` | the text of the notice that tells the subscribers an episode was replaced (see **Automatic publishing**): Telegram HTML, `{episode}` becomes the episode number, `\n` is a line break, up to 1000 characters. Empty = *Episode {episode} has been replaced with the English dub.* |
 | `DELETE_SERVICE_MESSAGES` | `true` (default) = the bot deletes the notices Telegram adds to the channels. `false` = leave them |
 | `IMPORT_OLD_POSTS` | `true` (default) = the posts that were in a channel before the bot was added are read into My posts too (see **Sync**). `false` = follow only what happens from now on |
@@ -135,13 +136,13 @@ Switched on by `DB_CHANNEL` **and** `COMMUNICATION_CHAT` (see **Settings**); the
 
    `Episode` is the episode number of the renamed file (zeros kept), `Channel` the id from the format, `Post` the copy in the
    Database Channel and `Ref` a token every answer repeats.
-2. This bot answers **📥 Message received** in the chat, then looks at that post of the Database Channel and **waits for its
-   🔁 Share URL button** - the file store adds it a few seconds after the post appears, so it looks again every 3 seconds, for at
-   least 10 seconds (`SHARE_URL_WAIT_SECONDS`, default 45), before it says *no 🔁 Share URL button found*. It looks through the bot
-   first; when the bot cannot read the post, or sees no button once the first 10 seconds are over (Telegram may not show a keyboard
-   that another bot added), the **userbot** looks as well (it joins the Database Channel like it does for edits; `USERBOT_SESSION`).
-3. The button's link is the **file link**: a Share URL button usually opens Telegram's share sheet
-   (`https://t.me/share/url?url=<file link>`), and the bot takes the share sheet off.
+2. This bot answers **📥 Message received** in the chat, then looks at that post of the Database Channel for its **file link**. A
+   🔁 Share URL button on the post is used when there is one. Otherwise this bot asks the **File Share Bot** in the chat
+   (`Get the file link` with `Channel:`, `Post:` and `Ref:` lines; the File Share Bot answers `🔗 File link ready` with the `URL:`).
+   Only when that bot does not answer within 30 seconds (an old one, or not set up) the button is waited for as before: every 3
+   seconds, for at least 10 seconds (`SHARE_URL_WAIT_SECONDS`, default 45), through the bot and, once the first 10 seconds are over,
+   the **userbot** as well (it joins the Database Channel like it does for edits; `USERBOT_SESSION`).
+3. A button's link may be wrapped in Telegram's share sheet (`https://t.me/share/url?url=<file link>`): the bot takes it off.
 4. The post is made in **the channel the message names** - nothing is guessed from the file name. That channel has to be connected
    to this bot (`/addchannel`, with the right to post). The post is a text with one button, made from two templates, and saved in My posts:
 
@@ -154,8 +155,9 @@ Switched on by `DB_CHANNEL` **and** `COMMUNICATION_CHAT` (see **Settings**); the
    `{channel}` the name of the channel the post goes to. No earlier post of the channel is needed.
 5. **✅ Post published successfully** (with the channel, the post link and the button) - or **❌ Publication failed: &lt;reason&gt;** -
    goes back to the chat as a reply, and the autorename bot shows it in its *Processing* message. Reasons that are reported: no
-   `Channel:` or `Episode:` line, the channel is not connected / is the Database Channel itself, the post is not a file, no
-   🔁 Share URL button after the wait (and who looked), a link that cannot be used, Telegram refusing the post.
+   `Channel:` or `Episode:` line, the channel is not connected / is the Database Channel itself, the post is not a file, the File
+   Share Bot could not make the link, no File Share Bot answer and no 🔁 Share URL button after the wait (and who looked), a link
+   that cannot be used, Telegram refusing the post.
 6. **Deleting it again.** The autorename bot puts a **🗑 Delete post** button on *Post published successfully* (it asks *Are you sure?*
    first). On **Yes** it writes this in the chat:
 
@@ -177,7 +179,7 @@ Switched on by `DB_CHANNEL` **and** `COMMUNICATION_CHAT` (see **Settings**); the
    from the channel and from My posts counts as deleted, so pressing the button twice (or deleting it in My posts first) is no error.
 
 7. **Only the link.** The autorename bot can also write `Get the share URL` (with `Post: <id of the copy in the Database Channel>` and `Ref`) when
-   it could not see the 🔁 Share URL button itself. This bot answers **📥 Message received**, waits for the button exactly as above (userbot included)
+   it could not see the 🔁 Share URL button itself. This bot answers **📥 Message received**, gets the link exactly as in item 2
    and replies **🔗 Share URL ready** with `URL: <file link>`, or **❌ Share URL failed: &lt;reason&gt;**. Nothing is posted in any channel.
 
 8. **Already posted?** After a *manual* rename the autorename bot can ask whether that episode is already in the channel of the series.
@@ -275,19 +277,37 @@ Switched on by `DB_CHANNEL` **and** `COMMUNICATION_CHAT` (see **Settings**); the
     `Notify: no` is what the autorename bot writes when its owner declines after a file swap: nothing is posted, the channel's earlier notice goes, and the
     answer is **🧹 Notice cleared** - or **❌ Notice failed** when the old notice could not be deleted. A broadcast and this bot's own `/replace` leave the notice alone.
 
+**Batches.** After the autorename bot sorted a series into the Database Channel, it asks how many episodes go into one batch, gets
+one link per batch from the File Share Bot and writes this in the chat (long series in several parts):
+
+```
+Publish the batches
+Channel: -1001234567890
+Ref: 4821-a1b2c3.1
+Part: 1/1
+Batch: 01-20 https://t.me/yourfilebot?start=...
+Batch: 21-40 https://t.me/yourfilebot?start=...
+```
+
+This bot answers **📥 Message received**, posts one post per line in that channel - *Episodes 01 to 20* / *Click the button below to
+download 👇* with a **Download Episodes 01 to 20** button (a single episode uses the `/autopublish` templates, several seasons put
+*Season 2* in front) - and replies **✅ Batch posts published** (`Posted:` and `First:` lines) or **❌ Publication failed: &lt;reason&gt;**.
+The posts are saved in My posts. What was posted for a `Ref` is remembered, so a request sent again after a failure or a restart
+posts only what is missing.
+
 **`/autopublish`** (owner) shows the two templates and changes them: **✏️ Message text** (send the new text: Telegram formatting is kept,
 or type HTML / Markdown - `/formatting`), **✏️ Button name**, **👁 Preview** (a post for episode 05), **↩️ Default text** / **↩️ Default button**.
 Words in braces that are not variables are refused, so a typo does not end up in a channel.
 
 **Set-up that has to be right (Telegram's rules, not mine)**
 
-- Both bots must be **in the communication chat**, and **Bot-to-Bot Communication Mode** has to be on for them in @BotFather. A bot only receives
+- All three bots (this one, the autorename bot and the File Share Bot) must be **in the communication chat**, and **Bot-to-Bot Communication Mode** has to be on for them in @BotFather. A bot only receives
   another bot's messages in a group when that mode is on and the message is meant for it (a reply to its own message, a command aimed at it)
   or the bot is an admin there with Group Privacy off - so make this bot an admin of the chat and turn **Group Privacy off** in @BotFather
   (if it still sees nothing, remove it from the chat and add it again). The answers of this bot are replies to the autorename bot's message,
   which is the case that always reaches it.
-- This bot and the autorename bot must be admins of the Database Channel (this one only reads it). The userbot is optional there.
-- Only messages of `AUTORENAME_BOT_ID` in `COMMUNICATION_CHAT` are acted on, each once; one post is made, deleted, relinked or announced at a time (a check only reads, so it does not wait).
+- This bot, the autorename bot and the File Share Bot must be admins of the Database Channel (this one only reads it). The userbot is optional there.
+- Requests are taken from `AUTORENAME_BOT_ID` in `COMMUNICATION_CHAT` only (the File Share Bot's messages there only answer this bot's own questions), each once; one post is made, deleted, relinked or announced at a time (a check only reads, so it does not wait).
 - **Not tested against real Telegram** - the tests use a simulated channel and chat (see **Tests**). Whether Telegram shows this bot the
   keyboards another bot adds to a channel post, and delivers the autorename bot's messages as described above, is exactly what the
   userbot fallback and the set-up above are for; the first run on a test channel will tell.
@@ -846,7 +866,7 @@ posts, so cancelled drafts don't skip numbers and editing or deleting the last p
 the flows that use it, `tests/test_rich.py` and `tests/test_rich_flows.py` the rich messages (what is recognised, what is sent,
 receiving, editing, broadcast, the userbot, /swap, the sync and /repost), `tests/test_rich_refused.py` the blocks Telegram
 refuses (the conversion, finding them, ✂️ Leave those out), `tests/test_userbot_edit.py` the userbot's editor and `tests/test_replace_userbot.py` the
-bot-first, userbot-second edit of `/replace` and My posts. `tests/test_dbpublish.py` covers the automatic publishing: the message of the autorename bot,
+bot-first, userbot-second edit of `/replace` and My posts. `tests/test_batches.py` covers the batches of a series and asking the File Share Bot for a link; `tests/test_dbpublish.py` covers the automatic publishing: the message of the autorename bot,
 the wait for the Share URL button (a fake clock: never less than 10 seconds), the userbot looking, the channel taken from the message, the
 templates (formatting, emoji offsets) and `/autopublish`; `tests/test_dblink.py` the link-only request; `tests/test_dbdelete.py` the deletion of such a post: the message, the bot and
 the userbot deleting, what is left alone (posts not published automatically, the Database Channel) and every reason it reports.

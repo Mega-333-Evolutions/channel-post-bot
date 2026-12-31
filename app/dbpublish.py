@@ -24,6 +24,15 @@ Deleting: the "Delete post" button of the autorename bot writes "Delete the publ
 deletes that post in the channel - only one it published by itself - and in My posts, and answers "Post deleted successfully"
 (also when the post was already gone) or "Deletion failed: <why>".
 
+Batches: after the autorename bot sorted a series into the Database Channel it asks the File Share Bot for one link per batch of
+episodes, then writes "Publish the batches" (Channel / Ref / Part lines and a "Batch: 01-20 <link>" line per post). "Message
+received" at once; the posts are made ("Episodes 01 to 20", with its download button) and "Batch posts published" (Posted: /
+First: lines) or "Publication failed: <why>" goes back. What was posted for a Ref is noted, so a request sent again after a
+failure posts only what is missing.
+
+The link of a post of the Database Channel: its 🔁 Share URL button when it has one (the file-store bot used to add it), else
+the File Share Bot is asked for it ("Get the file link"); only when that bot does not answer is the button waited for.
+
 Two more questions, asked before an episode is uploaded again (episodes.py explains how the season is found):
 
     Check if the episode is already uploaded    Channel / Title / Season / Episode / File / Ref lines
@@ -46,6 +55,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import secrets
 import time
 import unicodedata
 from collections import OrderedDict
@@ -56,6 +66,7 @@ from urllib.parse import unquote
 from telethon import errors, types
 from telethon.helpers import add_surrogate, del_surrogate
 
+from .autopost import pad, title_of
 from .buttons import norm_url
 from .buttons_sync import ButtonsNotShown, ensure_markup
 from .common import Ctx, send_post
@@ -66,7 +77,7 @@ from .linkswap import apply_span_replacements
 from .replace_engine import TelegramStuck, fetch_messages, get_top_id, is_skippable
 from .replaced import clear_notice, send_notice
 from .repost_engine import delete_batch, gone_ids
-from .tgutil import button_url, de_entities, explain_rpc, peer_of, post_link, ser_entities, ser_markup
+from .tgutil import button_url, de_entities, explain_rpc, flood_retry, peer_of, post_link, ser_entities, ser_markup
 from .userbot import UserbotError, delete_problem_text
 
 log = logging.getLogger(__name__)
@@ -74,6 +85,10 @@ log = logging.getLogger(__name__)
 POLL_SECONDS = 3.0  # between two looks at the post while the Share URL button is awaited
 BOT_ONLY_SECONDS = 10.0  # for this long only the bot looks (the button is not there yet anyway); then the userbot looks too
 KEEP_NOTICES = 200  # notices remembered, so one that is delivered twice is answered once
+FILE_STORE_WAIT = 30.0  # seconds the File Share Bot has to answer "Get the file link"
+BATCH_GAP = 1.5  # seconds between two posts of a batch request (a channel takes about 20 messages a minute)
+BATCH_RECORDS = "batch:index"  # the settings key that lists the records of posted batches, oldest first
+KEEP_BATCH_RECORDS = 300  # ... and how many of them are kept
 
 SETTING_KEY = "autopublish"  # where the templates live (db.get_setting)
 DEFAULT_TEXT = "Episode {episode}\n\nClick the button below to download 👇"
@@ -88,6 +103,11 @@ _LINK_RX = re.compile(r"(?i)\A\s*get\s+the\s+share\s+url\b")
 _CHECK_RX = re.compile(r"(?i)\A\s*check\s+if\s+the\s+episode\s+is\s+already\s+uploaded\b")
 _REPLACE_RX = re.compile(r"(?i)\A\s*replace\s+the\s+link\s+of\s+the\s+published\s+post\b")
 _ANNOUNCE_RX = re.compile(r"(?i)\A\s*announce\s+the\s+replaced\s+episode\b")
+_BATCH_RX = re.compile(r"(?i)\A\s*publish\s+the\s+batches\b")
+_BATCH_LINE_RX = re.compile(
+    r"(?im)^[ \t]*batch[ \t]*:[ \t]*(?:s(\d{1,3})[ \t]+)?(\d{1,6})(?:[ \t]*-[ \t]*(\d{1,6}))?[ \t]+((?:https?|tg)://\S+)[ \t]*$"
+)
+_FILE_LINK_RX = re.compile(r"(?i)file\s+link\s+(ready|failed)\s*[:\-–]?[ \t]*(.*)")
 _SHARE_RX = re.compile(r"(?i)\bshare\s*url\b")
 _SHARE_LINK_RX = re.compile(r"(?i)^https?://(?:t\.me|telegram\.me|telegram\.dog)/share(?:/url)?\?(.*)$")
 # {episode}, {episode number}, {episode_number}, {channel} (also {channel name}); spaces inside the braces do not matter
@@ -499,6 +519,62 @@ def announce_failed_text(reason: str, notice: Optional[AnnounceNotice] = None) -
     return f"❌ Notice failed: {reason[:600]}" + (f"\nFile: {notice.file}" if notice is not None and notice.file else "") + _tail(notice)
 
 
+# ------------------------------------------------------------------------------------------------ batches of episodes
+@dataclass
+class EpisodeBatch:
+    first: int
+    last: int
+    link: str
+    season: Optional[int] = None  # given when the request covers several seasons
+
+
+@dataclass
+class BatchNotice:
+    channel: Optional[int] = None
+    channel_raw: str = ""
+    ref: str = ""
+    batches: list = field(default_factory=list)  # [EpisodeBatch]
+    unreadable: int = 0  # "Batch:" lines that could not be read
+
+
+def parse_batch_notice(text: Optional[str]) -> Optional[BatchNotice]:
+    """"Publish the batches" (Channel / Ref / Part lines, then "Batch: 01-20 <link>" lines); None for anything else."""
+    if not _BATCH_RX.search(text or ""):
+        return None
+    batches = [
+        EpisodeBatch(int(first), int(last or first), link, int(season) if season else None)
+        for season, first, last, link in _BATCH_LINE_RX.findall(text)
+    ]
+    raw = _field(text, "channel")
+    lines = len(re.findall(r"(?im)^[ \t]*batch[ \t]*:", text))
+    return BatchNotice(chat_number(raw), raw, _field(text, "ref")[:30], batches, lines - len(batches))
+
+
+def batch_received_text(notice: BatchNotice) -> str:
+    n = len(notice.batches)
+    return f"📥 Message received - publishing {n} post{'s' if n != 1 else ''}…" + _tail(notice)
+
+
+def batch_published_text(posted: int, total: int, first: str, notes: list, notice: BatchNotice) -> str:
+    lines = ["✅ Batch posts published", f"Posted: {posted} of {total}"]
+    if first:
+        lines.append(f"First: {first}")
+    return "\n".join(lines + [f"ℹ️ {n}" for n in notes]) + _tail(notice)
+
+
+def batch_failed_text(reason: str, posted: int, total: int, notice: BatchNotice) -> str:
+    reason = " ".join((reason or "unknown reason").split())
+    return f"❌ Publication failed: {reason[:600]}\nPosted: {posted} of {total}" + _tail(notice)
+
+
+class BatchFailure(Exception):
+    """A batch request that stopped halfway: why, and how many of its posts are there."""
+
+    def __init__(self, reason: str, posted: int):
+        super().__init__(reason)
+        self.posted = posted
+
+
 # ------------------------------------------------------------------------------------------------ chat ids, names
 def channel_id_of(value: int) -> int:
     """The id the database keeps for a channel, from the id as Telegram apps write it (-100…); a bare id stays as it is."""
@@ -665,6 +741,8 @@ class AutoPublisher:
         self._sleep, self._clock = sleep, clock
         self.lock = asyncio.Lock()  # one post at a time
         self._handled: "OrderedDict[int, None]" = OrderedDict()
+        self._asked: dict = {}  # Ref -> the future the answer of the File Share Bot goes to
+        self.file_store_wait = FILE_STORE_WAIT
 
     @property
     def enabled(self) -> bool:
@@ -675,13 +753,15 @@ class AutoPublisher:
         """A message of the autorename bot in the communication chat."""
         text = getattr(event, "raw_text", None)
         check = parse_check_notice(text)
+        batch = parse_batch_notice(text)
         replacement = parse_replace_notice(text)
         announcement = parse_announce_notice(text)
         notice = parse_notice(text)
         removal = None if notice is not None else parse_delete_notice(text)
         lookup = None if notice is not None or removal is not None else parse_link_notice(text)
         if (
-            check is None and replacement is None and announcement is None and notice is None and removal is None and lookup is None
+            check is None and batch is None and replacement is None and announcement is None and notice is None and removal is None
+            and lookup is None
         ) or event.id in self._handled:
             return  # something else it says, or the same notice again
         self._handled[event.id] = None
@@ -689,6 +769,9 @@ class AutoPublisher:
             self._handled.popitem(last=False)
         if check is not None:
             await self._check(event, check)
+            return
+        if batch is not None:
+            await self._batches(event, batch)
             return
         if replacement is not None:
             await self._replace(event, replacement)
@@ -714,6 +797,103 @@ class AutoPublisher:
                 log.exception("automatic publishing failed")
                 text = failed_text(f"something went wrong inside the bot ({type(e).__name__}: {str(e)[:150]})", notice)
         await self._answer(event, text)
+
+    async def _batches(self, event: Any, notice: BatchNotice) -> None:
+        """A request to post a series in batches: "received", then "published" or why not."""
+        await self._answer(event, batch_received_text(notice))
+        total = len(notice.batches)
+        async with self.lock:
+            try:
+                text = batch_published_text(*await self.publish_batches(notice), notice)
+            except BatchFailure as f:
+                log.info("publishing batches: %s", f)
+                text = batch_failed_text(str(f), f.posted, total, notice)
+            except Failure as f:
+                log.info("publishing batches: %s", f)
+                text = batch_failed_text(str(f), 0, total, notice)
+            except Exception as e:  # noqa: BLE001 - the autorename bot must always get an answer
+                log.exception("publishing batches failed")
+                text = batch_failed_text(f"something went wrong inside the bot ({type(e).__name__}: {str(e)[:150]})", 0, total, notice)
+        await self._answer(event, text)
+
+    async def publish_batches(self, notice: BatchNotice) -> tuple:
+        """One post per batch in the channel of the message, in order. Returns (posts there now, asked for, link of the first,
+        notes). What was posted for this Ref is kept, so asking again posts only what is missing."""
+        if not notice.batches:
+            raise Failure("The message holds no “Batch:” line I can read.")
+        if notice.unreadable:
+            raise Failure(f"I cannot read {notice.unreadable} of the “Batch:” lines.")
+        ch = await self._target_channel(notice)
+        templates = await load_templates(self.ctx.db)
+        key = f"batch:{ch.id}:{notice.ref}"
+        posted = dict((await self.ctx.db.get_setting(key) or {}).get("posted") or {}) if notice.ref else {}
+        new = 0
+        total = len(notice.batches)
+        for batch in notice.batches:
+            if batch.link in posted:
+                continue
+            if new:
+                await self._sleep(BATCH_GAP)
+            try:
+                mid = await self._post_batch(ch, templates, batch)
+            except errors.RPCError as e:
+                raise BatchFailure(f"Telegram would not let the bot post in “{ch.title}”: {explain_rpc(e)}", self._count(notice, posted))
+            except Failure as f:
+                raise BatchFailure(str(f), self._count(notice, posted))
+            new += 1
+            posted[batch.link] = mid
+            if notice.ref:
+                if new == 1:
+                    await self._keep_record(key)
+                await self.ctx.db.set_setting(key, {"posted": posted})
+        notes = await self._old_notice_notes(ch) if new else []
+        if new < total:
+            notes = [f"{total - new} of the posts were there already.", *notes]
+        first = post_link(ch, posted[notice.batches[0].link])
+        return self._count(notice, posted), total, first, notes
+
+    @staticmethod
+    def _count(notice: BatchNotice, posted: dict) -> int:
+        return sum(1 for b in notice.batches if b.link in posted)
+
+    async def _keep_record(self, key: str) -> None:
+        """Remember the settings key of a record of posted batches; the oldest records are dropped."""
+        keys = list((await self.ctx.db.get_setting(BATCH_RECORDS) or {}).get("keys") or [])
+        if key in keys:
+            return
+        keys.append(key)
+        while len(keys) > KEEP_BATCH_RECORDS:
+            await self.ctx.db.delete_setting(keys.pop(0))
+        await self.ctx.db.set_setting(BATCH_RECORDS, {"keys": keys})
+
+    async def _post_batch(self, ch: Any, templates: Templates, batch: EpisodeBatch) -> int:
+        """The post of one batch: a single episode from the /autopublish templates, several as "Episodes 01 to 20". Returns its
+        message id."""
+        db = self.ctx.db
+        link = norm_url(batch.link)
+        if not link:
+            raise Failure(f"The link of episode {pad(batch.first)} is not one I can use: {batch.link[:150]}")
+        if batch.first == batch.last and batch.season is None:
+            text, entities, label = render_post(templates, {"episode": pad(batch.first), "channel": ch.title or ""})
+            if not text.strip() or not label:
+                raise Failure("The message text or the button name of the post comes out empty - check /autopublish.")
+        else:
+            title = title_of(batch.first, batch.last)
+            if batch.season is not None:
+                title = f"Season {batch.season} {title}"
+            text, entities, label = f"{title}\n\nClick the button below to download 👇", [], f"Download {title}"[:BUTTON_SHOWN]
+        post = await db.create_post(
+            channel_id=ch.id, created_by=0, status="draft", source="bot", text=text, entities=entities,
+            buttons=[[{"t": label, "u": link}]], media_kind=None, media_file_id=None, link_preview=False,
+        )
+        try:
+            sent = await flood_retry(lambda: send_post(self.ctx.client, peer_of(ch), post))
+        except BaseException:
+            await db.delete_post(post.id)
+            raise
+        await db.release_slot(ch.id, sent.id, keep_pid=post.id)
+        await db.update_post(post.id, status="sent", message_id=sent.id, sent_at=utcnow())
+        return sent.id
 
     async def _check(self, event: Any, notice: CheckNotice) -> None:
         """"Is this episode already posted?": "received" at once, then what the channel shows. It only reads, so it does not
@@ -797,7 +977,7 @@ class AutoPublisher:
 
     async def _answer(self, event: Any, text: str) -> None:
         try:
-            await event.reply(text, parse_mode=None, link_preview=False)
+            await flood_retry(lambda: event.reply(text, parse_mode=None, link_preview=False))
         except Exception as e:  # noqa: BLE001
             log.warning("could not answer in the communication chat: %s", e)
 
@@ -1043,12 +1223,14 @@ class AutoPublisher:
 
     # ------------------------------------------------------------------------------------ waiting for the button
     async def _wait_for_share(self, ch: Any, notice: Notice) -> Seen:
-        """Look at the Database Channel post until it shows its Share URL button. The file-store bot adds that button a
-        few seconds after the post appears, so "no button" is only an answer once the whole wait is over."""
+        """The file link of a Database Channel post: its Share URL button, looked for once, else the File Share Bot is asked.
+        When that bot does not answer, the button is waited for (an older file-store bot adds it a few seconds after the post
+        appears, so "no button" is only an answer once the whole wait is over)."""
         wait = max(MIN_SHARE_URL_WAIT, self.ctx.cfg.share_url_wait)
         started = self._clock()
         look = Look()
         seen: Optional[Seen] = None
+        asked = False
         try:
             while True:
                 seen = await self._look(ch, notice.post_id, look, userbot_too=self._clock() - started >= BOT_ONLY_SECONDS)
@@ -1056,6 +1238,12 @@ class AutoPublisher:
                     return seen
                 if seen is not None and not is_file(seen.msg):
                     raise Failure(f"The post of the Database Channel is not a file ({self._kind(seen.msg)}), so there is nothing to publish.")
+                if seen is not None and not asked:
+                    asked = True
+                    url = await self._ask_file_store(notice.post_id or seen.msg.id)
+                    if url:
+                        return Seen(seen.msg, ("Share URL", url), "store")
+                    continue  # no answer: the button may be there by now
                 if self._clock() - started >= wait:
                     break
                 await self._sleep(POLL_SECONDS)
@@ -1063,6 +1251,51 @@ class AutoPublisher:
             if look.reader is not None:
                 await look.reader.close()
         raise Failure(self._no_button(seen, look, wait))
+
+    async def _ask_file_store(self, post_id: int) -> str:
+        """The File Share Bot's link for a post of the Database Channel; "" when it does not answer (the button is waited for
+        then). Failure when it says it cannot make the link."""
+        if self.file_store_wait <= 0:  # not to be asked
+            return ""
+        ref = secrets.token_hex(4)
+        answer: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._asked[ref] = answer
+        try:
+            request = f"Get the file link\nChannel: {marked_chat_id(self.ctx.cfg.db_channel)}\nPost: {post_id}\nRef: {ref}"
+            try:
+                await flood_retry(lambda: self.ctx.client.send_message(
+                    marked_chat_id(self.ctx.cfg.comm_chat), request, parse_mode=None, link_preview=False))
+            except Exception as e:  # noqa: BLE001 - the button may still come
+                log.warning("could not ask the File Share Bot: %s", e)
+                return ""
+            try:
+                ready, detail = await asyncio.wait_for(answer, self.file_store_wait)
+            except asyncio.TimeoutError:
+                log.info("the File Share Bot did not answer about post %s: looking for the Share URL button instead", post_id)
+                return ""
+        finally:
+            self._asked.pop(ref, None)
+        if not ready:
+            raise Failure(f"The File Share Bot could not make the link: {detail or 'no reason given'}")
+        return detail
+
+    def file_store_answer(self, event: Any) -> None:
+        """"File link ready" / "File link failed" in the communication chat, for a question of :meth:`_ask_file_store`."""
+        text = getattr(event, "raw_text", None) or ""
+        waiting = self._asked.get(_field(text, "ref"))
+        found = _FILE_LINK_RX.search(text)
+        if waiting is None or waiting.done() or found is None:
+            return
+        sender = getattr(event, "sender_id", None)
+        store = self.ctx.cfg.file_share_bot_id
+        if (store and sender != store) or sender == self.ctx.cfg.autorename_bot_id:
+            return
+        if found.group(1).lower() == "ready":
+            url = _field(text, "url")
+            if url:
+                waiting.set_result((True, url))
+        else:
+            waiting.set_result((False, found.group(2).strip()))
 
     @staticmethod
     def _kind(msg: Any) -> str:
@@ -1081,7 +1314,10 @@ class AutoPublisher:
         else:
             where = "through the bot (no userbot is set up or reachable)"
         extra = f" {'; '.join(look.notes.values())}." if look.notes else ""
-        return f"No 🔁 Share URL button was found on that post of the Database Channel after waiting {secs} seconds (looked {where}).{extra}"
+        return (
+            f"No 🔁 Share URL button was found on that post of the Database Channel after waiting {secs} seconds (looked {where}), "
+            f"and the File Share Bot did not answer.{extra}"
+        )
 
     async def _look(self, ch: Any, post_id: Optional[int], look: Look, *, userbot_too: bool) -> Optional[Seen]:
         """One look: through the bot; when the bot cannot read the post, or sees no button once the file-store bot has had

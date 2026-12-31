@@ -153,6 +153,7 @@ async def make_app(tmp_path, **cfg):
     await app.db.save_channel(BLACK, 6, "Black Clover English", "blackclover", 1)
     app.clock = Clock()
     app.ctx.publisher = AutoPublisher(app.ctx, sleep=app.clock.sleep, clock=app.clock.now)
+    app.ctx.publisher.file_store_wait = 0  # (the tests of asking the File Share Bot are in test_batches.py)
     return app
 
 

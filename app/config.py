@@ -118,6 +118,7 @@ class Config:
     db_channel: Optional[int] = None  # the Database Channel the autorename bot copies renamed episodes into (DB_CHANNEL)
     comm_chat: Optional[int] = None  # the chat the autorename bot and this bot talk in (COMMUNICATION_CHAT)
     autorename_bot_id: int = DEFAULT_AUTORENAME_BOT_ID  # the only account whose messages in that chat are acted on
+    file_share_bot_id: Optional[int] = None  # the File Share Bot, asked for file links (None: whoever answers our question)
     share_url_wait: float = DEFAULT_SHARE_URL_WAIT  # seconds to wait for the 🔁 Share URL button of a new Database Channel post
     replaced_notice: str = ""  # the text of the notice under a replaced episode (REPLACED_NOTICE, {episode} in it); empty = the default one
 
@@ -174,6 +175,7 @@ def load_config() -> Config:
         db_channel=_chat_ref("DB_CHANNEL"),
         comm_chat=_chat_ref("COMMUNICATION_CHAT"),
         autorename_bot_id=_chat_ref("AUTORENAME_BOT_ID") or DEFAULT_AUTORENAME_BOT_ID,
+        file_share_bot_id=_chat_ref("FILE_SHARE_BOT_ID"),
         share_url_wait=_wait_seconds("SHARE_URL_WAIT_SECONDS"),
         replaced_notice=(os.getenv("REPLACED_NOTICE") or "").strip().replace("\\n", "\n")[:1000],
     )

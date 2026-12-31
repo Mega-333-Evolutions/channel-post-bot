@@ -95,6 +95,11 @@ def register(ctx: Ctx) -> None:
                 return  # (the filters above do this already)
             await ctx.publisher.handle(event)
 
+        @client.on(events.NewMessage(incoming=True, chats=chat))
+        async def h_file_store(event):  # the File Share Bot's answers to "Get the file link"
+            if getattr(event, "chat_id", None) == chat:
+                ctx.publisher.file_store_answer(event)
+
         log.info(
             "automatic publishing is on: Database Channel %s, communication chat %s, autorename bot %s",
             cfg.db_channel, cfg.comm_chat, cfg.autorename_bot_id,
